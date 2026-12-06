@@ -9,9 +9,45 @@ Claude (or any MCP client) can now see, control and **listen to** Steinberg Cuba
 
 The installer needs no admin rights and no pre-installed Python. Full guide (Spanish): `docs/CONFIGURAR_CUBASE.md`, inside the ZIP.
 
+## New in 1.4.0 (everything learned mixing two real Cubase 16 projects)
+
+### Large projects: bulk reads, a request queue, stable references
+* **Bulk reads.** `get_param_all_channels` reads one parameter (e.g. `Salida`, tag 4102) of every channel in a few requests instead of ~100 calls. New script ops `da_channels`, `da_nodes`, `da_chain`.
+* **Request queue.** At most `NEOCP_MAX_INFLIGHT` (2) requests in flight, `NEOCP_MIN_GAP_MS` (8 ms) apart; read-only requests are retried once after a timeout (`NEOCP_READ_RETRIES`); after `NEOCP_BREAKER_TIMEOUTS` (4) consecutive timeouts a circuit breaker pauses requests for a few seconds instead of piling more work onto a hung Cubase. `bridge_health` pings Cubase and says whether it is ok, slow, or not answering; `connection_status` includes the same counters.
+* **Stable references.** `get_object_parameters`, `set_object_parameter` and the new tools accept a name instead of a numeric id: `"Lead Vocal"`, `"uid:<uid>"`, `"Lead Vocal/Pro-Q 3"` (`#2` for the second match). Cached ids are checked against Cubase before use, so renumbering after reopening the project is detected.
+* **`get_chain(channel)`**: every insert with plug-in name, uid, bypass state and key parameters, in one call. `list_plugin_slots`/track names now search every bank page, not only the 32 mirrored tracks.
+* **Writes that tell you when they fail.** `set_object_parameter` / `set_plugin_parameter` return `warnings` when the value was clamped (e.g. Blue Cat Gain to -60 dB), snapped to steps, or ignored because the channel is in automation Read mode.
+* **Real units.** `set_object_parameter_units(object, tag, -2, "dB")`. Scale table for Pro-Q 3 (band gain/frequency/output), Pro-L 2 gain, Pro-C 2 threshold, Blue Cat's Gain; then Cubase's plain conversion (15+); then a bracketed search on the displayed number that starts from the current value (no sweep to the extremes). Always verified against the display; the original value is restored on failure.
+* **`measure_song_loudness`**: whole song in one continuous capture: integrated / short-term / momentary LUFS, LRA, true peak over the whole file (it was limited to the first 300 s), a short-term timeline by bar, and the gain needed for -14 LUFS with the resulting true peak.
+* **`activity_map`**: in which bars does each track make sound (from the track meters, no audio routing). `dry_run` estimates the time.
+* **Transport / mixer.** `get_transport_state` verifies `playing` (fresh read + cursor movement) and reports a stale flag. `mixer_overview(page=N)` / `all_pages=True` instead of only the first 32 tracks.
+* **`write_automation` fixes.** An explicit `curve="linear"` is honoured (before, a dB fade silently became exponential); `"bar"` points without `start_bar` no longer produce a flat line (window taken from the points); points outside the window are reported; plug-in targets accept real units for plug-ins in the scale table.
+* `send_destination` probes whether DirectAccess exposes a send's destination and sets it when it does (untested on a real Cubase: reports clearly when it is not exposed).
+* Not verified on real hardware: everything above is covered by tests against the mock Cubase; the plug-in container lookup in `da_chain` follows the layout seen on Cubase 16 (container found by name, fallback channel id + 11).
+
+### Tempo changes, timecode displays, transport, audio-engine health
+* **Bars follow tempo changes.** `set_position(bar=N)` used the tempo at the cursor, so in a song that goes 100 -> 150 BPM it landed in the wrong place. Now: if a Bars+Beats display exists (primary or secondary) Cubase resolves the bar itself; if both displays are time/timecode, bars are converted through the project's **tempo map**. New `get_tempo_map` tool (finds the tempo segments by probing the cursor, restores the cursor, cached 2 min). `measure_song_loudness`, `activity_map` and `listen_to_cubase` use it too (durations, bar numbers in the timelines and chord lists, end of song from a timecode right locator).
+* **`set_position(position="109.1.1.0")` is always bars.beats.16ths.ticks**, also when the primary display is timecode (before it landed at 5:00).
+* **Transport state settles.** `get_transport_state` waits until the pushed readings stop changing (no more stale cursor right after play/stop/locate), says that `tempo_bpm` is the tempo at the cursor, reports `tempo_track` / `tempo_range` once the map is known, and warns when the cursor is past the right locator.
+* **`listen` / `listen_to_cubase` / `measure_song_loudness` detect audio-engine dropouts** (digital-silence gaps in the middle of the signal) and mostly-silent captures while playing, and say the measurement is not reliable (ASIO-Guard / CPU).
+* **`system_load`** (CPU, memory, busiest processes, Cubase / Voicemeeter / audiodg) runs where the NeoCP server runs, i.e. on the Windows PC when started from Claude Code there, so Windows processes are visible. **`performance_probe`** searches the DirectAccess tree for Cubase's performance / ASIO-Guard meters and says plainly when they are not exposed.
+* **`meter_window`**: held peak, average, RMS and active share per channel over a window, for any channel including buses and FX (not only the 32 mirrored tracks).
+* **`listen_to_channel`**: solo one channel or bus, capture it, restore solo (refuses when other channels are already soloed).
+* `get_object_parameters`: sorted by tag by default (Pro-Q 3's native order is scrambled) and `exact=True` for whole-title matches. `set_insert_state` documents (and reminds) that bypass does not release CPU, deactivate does.
+* Still not possible from the API: fixing a send's destination (probe only) and reading Cubase's own Performance meter (use `system_load`).
+
+### Reading state correctly (second round of feedback)
+* **Writes return a re-read, not the echo.** `set_object_parameter` / `set_object_parameter_units` re-read the parameter ~100 ms after writing and answer with that (`value_source`), plus `on` for mute / solo / read flags. Before, the value just written was reported back as if it were the state (a muted kick was measured as active).
+* **Title filters understand the Cubase language.** `get_object_parameters`, `get_param_all_channels` and `project_state_check` try the English, Spanish and German title of common controls together ("mute" also finds "Enmudecer"). When nothing matches, the answer says "0 matches, this is NOT off" and lists the object's real titles.
+* **`project_state_check`**: mute, solo, solo-defeat, read-automation and output of EVERY channel in a few requests, with the cascade: solo of a group lighting up its children, children silenced by a muted parent bus, channels routed straight to the main output. `review_project` now says it only sees the current bank of 32 tracks.
+* `list_plugin_slots` returns the plug-in NAME of every slot. `list_tracks` waits for the page's names to settle (stale names from the previous page used to repeat) and reports `reached_page`. `find_host_objects` says whether the search was complete (`complete`, `stopped_by`) and accepts `max_nodes`.
+
+### Verifying it on your Cubase
+* `run_selftest` checks the 1.4.x features on the running Cubase (bulk reads, name/uid addressing, insert chain, send-destination and performance-meter probes, system load, bridge health, transport flag, tempo-map probe with cursor restore, `set_position(bar=9)`), and saves a JSON report (`report_file`) to send back or attach to an issue.
+
 ## New in 1.3.4
 * Hardening: any unexpected error inside a tool now comes back to Claude as a readable message (type, cause and hint) instead of a bare "Error executing tool". For example, `list_audio_inputs` without the audio library installed used to fail like that.
-* New test that calls all 87 tools through the MCP server with realistic arguments. The published wheel was also verified over real stdio with mcp 2.3.0 and 1.30.0.
+* New test that calls all 87 tools (94 as of 1.4.0) through the MCP server with realistic arguments. The published wheel was also verified over real stdio with mcp 2.3.0 and 1.30.0.
 
 ## New in 1.3.3 (important fix)
 * **Fix: every tool failed with "Error executing tool …"** with recent `mcp` versions (≥ 1.10, including 2.x). Tools return JSON text, but the SDK built an output schema from the `-> dict` annotations and rejected the result. Structured output is now disabled for NeoCP tools, with a fallback for older SDKs. Thanks for the detailed report.

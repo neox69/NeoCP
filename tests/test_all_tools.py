@@ -79,12 +79,21 @@ def args_for(name, wav):
                          "listen_after": False},
         "bind_new_command": None,  # writes to the user's home; covered in test_e2e with a temp dir
         "run_selftest": {}, "review_project": {}, "reconnect": {},
+        "get_param_all_channels": {"parameter": "thresh"}, "get_chain": {"channel": 1},
+        "set_object_parameter_units": {"object_id": 7, "tag": 4300, "value": -2, "unit": "dB"},
+        "send_destination": {"channel": "Compressor"},
+        "measure_song_loudness": {"start_bar": 1, "end_bar": 1.5, "tail_seconds": 0.1},
+        "activity_map": {"tracks": ["Bass"], "end_bar": 1.5}, "bridge_health": {},
+        "mixer_overview": {"all_pages": True},
+        "get_tempo_map": {}, "meter_window": {"seconds": 0.3, "interval": 0.05},
+        "listen_to_channel": {"channel": "Compressor", "seconds": 0.2}, "system_load": {"sample_s": 0.2},
+        "performance_probe": {}, "project_state_check": {}, "list_plugin_slots": {"track": 0},
     }
     return table.get(name, {})
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
-EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track"}
+EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track", "listen_to_channel"}
 
 
 def _content_text(res):

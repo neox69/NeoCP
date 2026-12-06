@@ -36,7 +36,7 @@ Este proyecto parte del análisis de los servidores existentes: [hedidjs/cubase-
 | Mezcla en bucle cerrado | ✗ | ✗ | **✓ escucha → ajusta faders/EQ → vuelve a escuchar** |
 | Automatización (curvas, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volumen, pan, envíos, quick controls, cualquier parámetro de plug-in** |
 | Cargar instrumento o efecto por nombre | ✗ | ✓ | **✓ "pon un Retrologue", "añade una reverb" (Cubase 15)** |
-| Herramientas MCP | 13 | ~20 | **87, más recursos y prompts** |
+| Herramientas MCP | 13 | ~20 | **100, más recursos y prompts** |
 | Tests | ✗ | parciales | **Extremo a extremo: el script real corre en un simulador de Cubase** |
 
 ## Arquitectura
@@ -145,7 +145,7 @@ claude mcp add neocp -- neocp
 
 Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
-## Herramientas (87)
+## Herramientas (100)
 
 **Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -159,11 +159,11 @@ Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
 **Channel strip**: `set_eq_band`, `set_pre_filter`, `set_strip_module`, `set_insert_state`, `set_quick_control`, `set_instrument_parameter`, `instrument_parameter_bank`
 
-**Plug-ins y objetos internos (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (por nombre: *"pon el Threshold del Compressor a -18 dB"*), `list_available_plugins`, `load_plugin`, `remove_plugin`
+**Plug-ins y objetos internos (DirectAccess)**: `explore_host_objects`, `find_host_objects`, `get_object_parameters`, `set_object_parameter`, `set_plugin_parameter` (por nombre: *"pon el Threshold del Compressor a -18 dB"*), `set_object_parameter_units` (dB / Hz / ms reales), `get_chain` (cadena de plug-ins de un canal en una llamada), `get_param_all_channels` (un parámetro de todos los canales a la vez), `send_destination`, `list_available_plugins`, `load_plugin`, `remove_plugin`. Los objetos se pueden direccionar por nombre (`"Voz"`, `"Voz/Pro-Q 3"`, `"uid:…"`) en vez de por id numérico
 
 **Música**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
-**Escuchar**: `listen_to_cubase`, `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
+**Escuchar**: `listen_to_cubase`, `measure_song_loudness` (toda la canción), `activity_map` (en qué compases suena cada pista), `listen_to_channel`, `meter_window` (pico retenido por canal), `system_load`, `performance_probe`, `get_tempo_map` (compases con cambios de tempo), `project_state_check` (mute/solo/salida de todo el proyecto), `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
 
 **Ver y mezclar en bucle cerrado**: `show_spectrogram` (devuelve una imagen), `analyze_song_structure` (puede insertar marcadores), `gain_stage_tracks`, `fix_resonances` (detecta una resonancia, la recorta con la EQ y vuelve a escuchar), `match_loudness` (lleva el máster a -14 LUFS u otro objetivo) y `auto_mix_pass` (hace el ciclo completo e informa del antes y el después)
 
@@ -299,6 +299,8 @@ pytest
 * No se pueden renombrar pistas ni escribir notas directamente; las notas se graban, como se explica arriba.
 * Algunos comandos abren diálogos (por ejemplo, Añadir pista de instrumento o Importar MIDI).
 * La API no expone marcadores ni eventos del proyecto. Para navegar se usan los comandos `Locate Next Marker` y similares.
+* El destino de un send puede no estar expuesto por DirectAccess: `send_destination` lo comprueba y lo dice.
+* Con Cubase colgado o muy ocupado, las peticiones se encolan, se espacian y se reintentan solas; `bridge_health` dice si Cubase responde.
 
 ## Publicar una release (mantenedores)
 

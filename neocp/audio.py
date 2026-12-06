@@ -127,7 +127,30 @@ def loudness(audio: np.ndarray, sr: int) -> Dict[str, Any]:
     return {"integrated_lufs": round(float(integ), 2), "short_term_max_lufs": round(float(st.max()), 2),
             "momentary_max_lufs": round(float(m.max()), 2),
             "loudness_range_lu": None if lra is None else round(lra, 2),
-            "sample_peak_dbfs": round(db(sample_peak), 2), "true_peak_dbtp": round(db(true_peak(a)), 2)}
+            "sample_peak_dbfs": round(db(sample_peak), 2),
+            "true_peak_dbtp": round(db(true_peak(a, max_samples=a.shape[0])), 2)}
+
+
+def loudness_timeline(audio: np.ndarray, sr: int, window_s: float = 3.0, hop_s: float = 10.0) -> List[Dict[str, float]]:
+    """Short-term loudness (LUFS, K-weighted, `window_s` window) sampled every `hop_s` seconds:
+    [{"t": seconds, "lufs": value}]. Silent windows report -70."""
+    a = to_float(audio)
+    kw = k_weight(a, sr).astype(np.float64)
+    ch_w = np.ones(a.shape[1])
+    if a.shape[1] >= 5:
+        ch_w[3:5] = 1.41
+    sq = np.concatenate([np.zeros((1, kw.shape[1])), np.cumsum(kw ** 2, axis=0)])
+    win, hop = max(1, int(window_s * sr)), max(1, int(hop_s * sr))
+    out = []
+    n = a.shape[0]
+    pos = 0
+    while pos < n:
+        end = min(n, pos + win)
+        ms = (sq[end] - sq[pos]) / max(1, end - pos)
+        l = -0.691 + 10 * np.log10(max(float((ms * ch_w).sum()), 1e-12))
+        out.append({"t": round(pos / sr, 2), "lufs": round(max(float(l), -70.0), 2)})
+        pos += hop
+    return out
 
 
 def true_peak(a: np.ndarray, factor: int = 4, taps_per_phase: int = 12, max_samples: int = 48000 * 300) -> float:
@@ -670,3 +693,34 @@ def song_structure(audio: np.ndarray, sr: int, bpm: Optional[float] = None, beat
                     "start_s": round(sg["start"] * bar_len / sr, 2)})
     return {"bpm": round(float(bpm), 2), "bars": nbars, "form": "".join(labels),
             "sections": out, "novelty": [round(float(x), 2) for x in nov]}
+
+
+def detect_dropouts(audio, sr: int, min_gap_s: float = 0.02, floor: float = 1e-5) -> dict:
+    """Audio-engine dropouts in a capture: stretches of digital silence (|x| < floor) of at least min_gap_s
+    that sit BETWEEN signal (so the song's own pauses and the fade-out do not count unless they are very short
+    gaps inside playing material). An overloaded ASIO-Guard / CPU shows up as many short gaps or as long
+    silent stretches in the middle of the music. Returns count, total silent seconds, the first gaps (start s,
+    length s) and silence_ratio of the whole capture."""
+    import numpy as np
+    a = np.asarray(audio, dtype=np.float64)
+    if a.ndim > 1:
+        a = np.abs(a).max(axis=1)
+    else:
+        a = np.abs(a)
+    n = a.shape[0]
+    if n == 0:
+        return {"count": 0, "silent_s": 0.0, "silence_ratio": 1.0, "gaps": []}
+    quiet = a < floor
+    ratio = float(quiet.mean())
+    edges = np.diff(np.concatenate(([0], quiet.view(np.int8), [0])))
+    starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+    min_len = max(1, int(min_gap_s * sr))
+    gaps = []
+    for st, en in zip(starts, ends):
+        if en - st < min_len:
+            continue
+        if st == 0 or en >= n:  # leading / trailing silence is not a dropout
+            continue
+        gaps.append((round(st / sr, 3), round((en - st) / sr, 3)))
+    return {"count": len(gaps), "silent_s": round(sum(g[1] for g in gaps), 3),
+            "silence_ratio": round(ratio, 3), "gaps": [{"at_s": g[0], "length_s": g[1]} for g in gaps[:20]]}

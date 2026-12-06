@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 TrackRef = Union[int, str]
 
@@ -20,6 +21,9 @@ except ImportError:  # mcp 1.x
 from . import __version__
 from . import music as M
 from .bridge import CubaseBridge, CubaseError, SETUP_HINT, _parse_number
+from . import refs as R
+from . import tempo as TM
+from . import scales as SC
 
 logging.basicConfig(level=os.environ.get("NEOCP_LOG", "INFO"),
                     format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -50,6 +54,14 @@ How Cubase thinks (important):
 * write_automation performs fader/pan/send/plug-in moves in real time (ramps, fades, LFO, sidechain duck,
   trance gate, breakpoints). load_instrument / load_effect / create_instrument_track load plug-ins by
   name (Cubase 15+).
+* Many channels? Never loop one call per channel: get_param_all_channels reads one parameter (e.g. the
+  output routing) of every channel in a few paced requests, get_chain returns a channel's whole insert chain
+  (plug-in names, bypass, key parameters) in one call, and activity_map says in which bars each track plays.
+  Host objects can be addressed by NAME ('Lead Vocal', 'Lead Vocal/Pro-Q 3', 'uid:...') so ids that Cubase
+  renumbers do not matter. set_object_parameter_units sets plug-in parameters in dB / Hz / ms; writes that do
+  not land (clamped, snapped, ignored under automation Read) come back with "warnings": read them.
+  measure_song_loudness measures the whole song in one continuous capture; bridge_health tells whether Cubase
+  is busy, hung or closed (requests are queued, paced and retried automatically).
 * Values are reported with Cubase's own display strings (e.g. "-6.02 dB"), use them to verify.
 Always call get_session_info first to see tracks and transport state.
 """
@@ -62,8 +74,9 @@ DATA = Path(__file__).parent / "data"
 _COMMANDS: Optional[List[Dict[str, Any]]] = None
 
 
-def bridge() -> CubaseBridge:
-    """Return a connected bridge (created lazily so the server starts without Cubase)."""
+def bridge(connect: bool = True) -> CubaseBridge:
+    """Return a connected bridge (created lazily so the server starts without Cubase).
+    connect=False returns the bridge object without running the handshake (health checks)."""
     global _bridge
     with _bridge_lock:
         if _bridge is None:
@@ -74,7 +87,8 @@ def bridge() -> CubaseBridge:
                 raise CubaseError(f"cannot open MIDI ports: {e}. " + SETUP_HINT) from e
             _bridge = CubaseBridge(link)
         b = _bridge
-    b.ensure()
+    if connect:
+        b.ensure()
     return b
 
 
@@ -92,7 +106,7 @@ def tool(fn):
     """Register an MCP tool that converts errors into readable messages."""
     import functools
 
-    exempt = fn.__name__ in ("stop_notes", "connection_status", "search_commands", "list_command_categories")
+    exempt = fn.__name__ in ("stop_notes", "connection_status", "bridge_health", "search_commands", "list_command_categories")
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
@@ -227,6 +241,24 @@ def _resolve_track(b: CubaseBridge, track: Any) -> int:
     for ch in b.bank_channels():
         if name in ch["name"].lower():
             return ch["index"]
+    # not in the mirrored bank page: look through the other pages (projects with more than bank_size tracks)
+    start_page = b.bank_offset // b.bank_size
+    page = 0
+    while True:
+        moved = b.move_bank(page)
+        if moved < page:
+            break  # past the last page
+        chans = b.bank_channels()
+        for ch in chans:
+            if ch["name"].lower() == name:
+                return ch["index"]
+        for ch in chans:
+            if name in ch["name"].lower():
+                return ch["index"]
+        if not chans:
+            break
+        page += 1
+    b.move_bank(start_page)
     raise CubaseError(f"no track named '{track}'")
 
 
@@ -245,7 +277,104 @@ def connection_status() -> Dict[str, Any]:
     return {"server_version": __version__, "connected": b.connected, "write_mode": b.write_mode,
             "ports": b.link.describe(), "script": b.info, "controls": len(b.keys),
             "commands_bound": len(b.command_ids), "last_event_s_ago": round(time.time() - b.last_event_time, 2)
-            if b.last_event_time else None}
+            if b.last_event_time else None, "health": b.health(probe=False)}
+
+
+@tool
+def system_load(top: int = 8, sample_s: float = 1.0, watch: Optional[List[str]] = None) -> Dict[str, Any]:
+    """CPU / memory of the machine this NeoCP server runs on (the PC with Cubase when it was started from
+    Claude Code on that PC): total CPU, the busiest processes, and Cubase / audio-related processes (Cubase,
+    Voicemeeter, ASIO drivers, audiodg) with CPU %, memory and threads, plus a verdict. Use it when audio drops
+    out or `listen` reports dropouts: a dropout with Cubase near the CPU limit means plug-in load (freeze or
+    deactivate plug-ins; bypass does not release CPU); a busy third-party process means something else is eating
+    the machine. It cannot read Cubase's own Performance meter (not exposed by the API) but process CPU shows
+    the same story. watch = extra process-name substrings. Needs psutil (pip install psutil)."""
+    try:
+        import psutil
+    except ImportError as e:
+        raise RuntimeError("system_load needs psutil: pip install psutil") from e
+    names = ["cubase", "voicemeeter", "asio", "audiodg", "steinberg", "loopmidi", "vstbridge"] + [w.lower() for w in (watch or [])]
+    procs = []
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            p.cpu_percent(None)
+            procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    total = psutil.cpu_percent(interval=max(0.2, min(float(sample_s), 5.0)))
+    ncpu = psutil.cpu_count(logical=True) or 1
+    rows = []
+    for p in procs:
+        try:
+            cpu = p.cpu_percent(None)
+            mem = p.memory_info().rss / 1048576.0
+            rows.append({"name": p.info.get("name") or "?", "pid": p.pid, "cpu_percent_of_machine": round(cpu / ncpu, 1),
+                         "cpu_percent_one_core": round(cpu, 1), "memory_mb": round(mem), "threads": p.num_threads()})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    rows.sort(key=lambda r: -r["cpu_percent_one_core"])
+    mem = psutil.virtual_memory()
+    related = [r for r in rows if any(n in r["name"].lower() for n in names)]
+    out: Dict[str, Any] = {"cpu_percent_total": total, "logical_cpus": ncpu, "memory_percent_used": mem.percent,
+                           "memory_free_mb": round(mem.available / 1048576.0),
+                           "top_processes": rows[:max(1, top)], "audio_related": related[:20]}
+    cub = [r for r in related if "cubase" in r["name"].lower()]
+    verdict = []
+    if total > 85:
+        verdict.append(f"Machine CPU is at {total:.0f} %: audio dropouts are likely.")
+    if cub and cub[0]["cpu_percent_of_machine"] > 60:
+        verdict.append(f"Cubase uses {cub[0]['cpu_percent_of_machine']} % of the machine: heavy plug-in load. "
+                       "Deactivate or freeze plug-ins (bypass does not free CPU), raise the ASIO buffer.")
+    other = [r for r in rows[:5] if not any(n in r["name"].lower() for n in names) and r["cpu_percent_of_machine"] > 15
+             and r["name"].lower() not in ("system idle process", "idle")]
+    if other:
+        verdict.append("Another process is busy: " + ", ".join(f"{r['name']} {r['cpu_percent_of_machine']} %" for r in other))
+    if mem.percent > 90:
+        verdict.append(f"Memory is {mem.percent:.0f} % used: close other programs or freeze samplers.")
+    out["verdict"] = verdict or ["No obvious CPU / memory bottleneck at this moment."]
+    if not cub:
+        out["note"] = ("No Cubase process found on the machine where NeoCP runs: if Cubase is on another PC "
+                       "or the server runs in a VM, these numbers are not Cubase's machine.")
+    return out
+
+
+@tool
+def performance_probe() -> Dict[str, Any]:
+    """Look for Cubase's performance / ASIO-Guard / CPU / disk meters in the DirectAccess object tree. Most
+    Cubase versions do not expose them: then the answer says so (use system_load for process CPU, or open
+    Studio > VST Performance). Anything that is found is returned with its current value."""
+    b = bridge()
+    found: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    try:
+        roots = list((b.request("da_roots", timeout=10) or {}).keys())
+    except CubaseError as e:
+        return {"exposed": False, "error": str(e)}
+    for root in roots:
+        for kw in ("performance", "asio", "cpu", "rendimiento", "disk", "guard"):
+            try:
+                r = b.request("da_find", root=root, query=kw, depth=4, limit=8, max_nodes=800, timeout=15)
+            except CubaseError as e:
+                errors.append(f"{root}/{kw}: {e}")
+                break
+            for n in r.get("found", []):
+                found.append({"root": root, "query": kw, **{k: n.get(k) for k in ("id", "title", "type", "name")}})
+    out: Dict[str, Any] = {"exposed": bool(found), "roots_searched": roots, "found": found[:40]}
+    if not found:
+        out["note"] = ("Cubase does not expose its Performance meter through DirectAccess. Use system_load for "
+                       "Cubase's CPU use, or Studio > VST Performance on screen.")
+    if errors:
+        out["errors"] = errors[:5]
+    return out
+
+
+@tool
+def bridge_health(probe: bool = True) -> Dict[str, Any]:
+    """Is Cubase alive and answering? Pings it and reports timeouts, automatic retries and whether the request
+    breaker is open, with advice (Cubase hung, busy or closed). Works even when the handshake has not been done.
+    Use it before a long operation, or after a timeout, instead of retrying blindly."""
+    b = bridge(connect=False)
+    return b.health(probe=probe)
 
 
 @tool
@@ -277,11 +406,23 @@ def get_session_info() -> Dict[str, Any]:
 
 @tool
 def list_tracks(page: int = 0) -> Dict[str, Any]:
-    """List tracks (name, index, color). Projects with more tracks than the bank size are paged."""
+    """List tracks (name, index, color). Projects with more tracks than the bank size are paged: page 0 = tracks
+    0-31, page 1 = 32-63... The bank is moved and the names are read only once they have settled (stale names
+    from the previous page used to repeat). `reached_page` is the page really shown; when the page does not
+    exist a warning says which is the last one."""
     b = bridge()
-    if page * b.bank_size != b.bank_offset:
-        b.ensure_track_in_bank(page * b.bank_size)
-    return {"page": page, "bank_size": b.bank_size, "tracks": b.bank_channels()}
+    size = b.bank_size
+    reached = page
+    if page * size != b.bank_offset:
+        reached = b.move_bank(page)
+    else:
+        b.settle_bank()
+    lo, hi = reached * size, (reached + 1) * size
+    tracks = [t for t in b.bank_channels() if lo <= t["index"] < hi]
+    out: Dict[str, Any] = {"page": page, "reached_page": reached, "bank_size": size, "tracks": tracks}
+    if reached != page:
+        out["warning"] = f"page {page} does not exist: the last page is {reached} (showing it)."
+    return out
 
 
 @tool
@@ -328,7 +469,8 @@ def get_selected_track_info(include_parameters: bool = True) -> Dict[str, Any]:
 def review_project() -> Dict[str, Any]:
     """Instant project review from the live mirror (no audio needed): forgotten solos/mutes, armed tracks,
     hot or untouched faders, everything panned centre, unused sends, tempo left at default, empty tracks.
-    Returns prioritised findings with the tool to fix each one."""
+    Returns prioritised findings with the tool to fix each one. Looks only at the current bank of 32 tracks:
+    use project_state_check for the whole project."""
     b = bridge()
     b.refresh()
     tr = b.bank_channels()
@@ -367,8 +509,11 @@ def review_project() -> Dict[str, Any]:
         add("high", "No tracks found in the mirrored bank.", "create_track / produce_song")
     order = {"high": 0, "medium": 1, "low": 2, "info": 3}
     find.sort(key=lambda f: order[f["level"]])
-    return {"tracks": len(tr), "tempo": tempo, "findings": find or [{"level": "info", "finding": "Nothing obvious to fix.",
-                                                                       "fix": "listen_to_cubase for an audio check"}]}
+    return {"tracks": len(tr), "tempo": tempo,
+            "scope": f"ONLY the {b.bank_size} tracks of the current bank (offset {b.bank_offset}); for a project with "
+                     "more channels use project_state_check (mute / solo / output of everything)",
+            "findings": find or [{"level": "info", "finding": "Nothing obvious to fix.",
+                                  "fix": "listen_to_cubase for an audio check"}]}
 
 
 # ============================================================ transport
@@ -408,16 +553,75 @@ def transport(action: str) -> Dict[str, Any]:
     return get_transport_state.__wrapped__()
 
 
+def _cursor_warnings(b: CubaseBridge, st: Dict[str, Any]) -> List[str]:
+    """Warn when the cursor sits beyond the right locator / the end of the content."""
+    out: List[str] = []
+    fmt = b.transport.get("cursor_format")
+    cur = TM.parse_seconds(st.get("cursor"), fmt)
+    right = TM.parse_seconds(st.get("right"), fmt)
+    if cur is not None and right is not None and right > 1 and cur > right + 0.5:
+        out.append(f"The cursor is {cur - right:.1f} s after the right locator ({st.get('right')}): if the right "
+                   "locator marks the end of the song, nothing plays there. Use transport('go_to_start') or "
+                   "set_position.")
+    else:
+        cb, rb = TM.parse_bars(st.get("cursor"), fmt=fmt), TM.parse_bars(st.get("right"), fmt=fmt)
+        if cb and rb and cb[0] > rb[0] + 0.5:
+            out.append(f"The cursor (bar {cb[0]:g}) is after the right locator (bar {rb[0]:g}).")
+    return out
+
+
 @tool
-def get_transport_state() -> Dict[str, Any]:
-    """Tempo, play/record state, cursor/locator positions, cycle and metronome state."""
+def get_transport_state(settle: bool = True) -> Dict[str, Any]:
+    """Tempo, play/record state, cursor/locator positions, cycle and metronome state.
+    The state is pushed by Cubase asynchronously, so right after play/stop/locate it can still show the old
+    cursor; with settle=True (default) it waits until the readings stop changing. tempo_bpm is the tempo AT THE
+    CURSOR, not a project constant: tempo_track says whether the project has tempo changes (known after
+    get_tempo_map) and 'warnings' flags a cursor past the right locator."""
     b = bridge()
+    try:
+        play = b.is_playing()  # fresh read + cursor movement: the play flag alone can be stale
+    except CubaseError:
+        play = {"playing": _flag(b, "transport.play"), "flag_stale": None}
+    b.fresh(["transport.record", "transport.cycle", "transport.metronome"])
+    st = _settled_transport(b, timeout=0.7 if settle and not play["playing"] else 0.0)
     tr = b.transport
-    return {"tempo_bpm": tr.get("tempo"), "playing": _flag(b, "transport.play"),
-            "recording": _flag(b, "transport.record"), "cycle": _flag(b, "transport.cycle"),
-            "metronome": _flag(b, "transport.metronome"), "click_level": _val(b, "transport.clicklevel"),
-            "cursor": tr.get("cursor"), "cursor_format": tr.get("cursor_format"),
-            "cursor_secondary": tr.get("cursor2"), "left_locator": tr.get("left"), "right_locator": tr.get("right")}
+    out = {"tempo_bpm": tr.get("tempo"), "tempo_is": "tempo at the cursor (not a project constant)",
+           "playing": play["playing"], "play_flag_was_stale": play.get("flag_stale"),
+           "recording": _flag(b, "transport.record"), "cycle": _flag(b, "transport.cycle"),
+           "metronome": _flag(b, "transport.metronome"), "click_level": _val(b, "transport.clicklevel"),
+           "cursor": tr.get("cursor"), "cursor_format": tr.get("cursor_format"),
+           "cursor_secondary": tr.get("cursor2"), "left_locator": tr.get("left"), "right_locator": tr.get("right")}
+    cache = getattr(b, "_tempo_cache", None)
+    if cache and cache["epoch"] == b.epoch:
+        out["tempo_track"] = not cache["map"].constant
+        out["tempo_range"] = [cache["map"].summary()["bpm_min"], cache["map"].summary()["bpm_max"]]
+    else:
+        out["tempo_track"] = None
+        out["tempo_note"] = "Unknown whether the project has tempo changes: run get_tempo_map."
+    warns = _cursor_warnings(b, st)
+    if warns:
+        out["warnings"] = warns
+    return out
+
+
+@tool
+def get_tempo_map(refresh: bool = False, beats_per_bar: int = 4, end_s: Optional[float] = None,
+                  step_s: float = 20.0) -> Dict[str, Any]:
+    """The project's TEMPO MAP: tempo segments with their start time and bar, found by moving the cursor and
+    reading the tempo (stopped transport; the cursor goes back where it was). Needed to convert bars to time
+    when the song changes tempo (100 -> 150 BPM...) and the primary display is timecode. set_position,
+    measure_song_loudness, activity_map and listen_to_cubase use it automatically. Cached for 2 minutes;
+    refresh=True after editing the tempo track. Assumes a constant time signature (beats_per_bar)."""
+    b = bridge()
+    tm = _tempo_map(b, beats_per_bar, refresh=refresh, end_s=end_s, step_s=step_s)
+    cache = b._tempo_cache
+    out = {"constant": tm.constant, **tm.summary(), "scanned_beats": round(cache["beats"], 1),
+           "display": {"primary": b.transport.get("cursor_format"), "secondary": b.transport.get("cursor2_format"),
+                       "musical_display": _musical_display(b)}}
+    if _musical_display(b) is None:
+        out["note"] = ("Neither time display is bars+beats, so bars are converted with this map. For exact bar "
+                       "positions set Cubase's secondary time display to Bars+Beats (Project Setup / ruler).")
+    return out
 
 
 @tool
@@ -433,7 +637,11 @@ def set_tempo(bpm: float) -> Dict[str, Any]:
 
 def _is_musical(fmt: Any) -> bool:
     f = str(fmt or "").lower()
-    return (not f) or "bar" in f or "beat" in f or "musical" in f
+    if not f:
+        return True  # unknown yet: Cubase's default display is bars+beats
+    if TM.is_time_format(f):
+        return False
+    return any(w in f for w in ("bar", "beat", "musical", "compás", "compas", "takt", "mesure"))
 
 
 def _position_string(b: CubaseBridge, bar: Optional[float], beat: float = 1, position: Optional[str] = None,
@@ -456,18 +664,146 @@ def _position_string(b: CubaseBridge, bar: Optional[float], beat: float = 1, pos
     return f"{int(h)}:{int(m):02d}:{s_:06.3f}"
 
 
+def _time_string(b: CubaseBridge, secs: float) -> str:
+    """A time position written the way the primary display writes it (Cubase rejects other shapes)."""
+    fmt = b.transport.get("cursor_format")
+    sample = b.transport.get("cursor") or b.transport.get("left") or b.transport.get("right")
+    if TM.is_time_format(fmt) and sample:
+        return TM.format_like(secs, sample, fmt)
+    return TM.format_seconds(secs)
+
+
+def _musical_display(b: CubaseBridge) -> Optional[str]:
+    """Which time display can be addressed in bars.beats: 'primary', 'secondary' or None (both are time/timecode)."""
+    t = b.transport
+    if _is_musical(t.get("cursor_format")):
+        return "primary"
+    f2 = t.get("cursor2_format")
+    if f2 and _is_musical(f2):
+        return "secondary"
+    return None
+
+
+def _settled_transport(b: CubaseBridge, want: Optional[str] = None, timeout: float = 0.7) -> Dict[str, Any]:
+    """Transport state after the callbacks have caught up: the state is pushed by Cubase asynchronously, so
+    right after play/stop/locate it can still show the old cursor/tempo. Polls until the cursor matches `want`
+    (when given) and two consecutive reads agree."""
+    end = time.time() + timeout
+    last: Dict[str, Any] = {}
+    prev = None
+    while True:
+        last = b.request("transport", timeout=3)
+        key = (last.get("cursor"), last.get("tempo"))
+        if key == prev and (want is None or last.get("cursor") == want):
+            break
+        prev = key
+        if time.time() >= end:
+            break
+        time.sleep(0.06)
+    with b._cond:
+        for k in ("cursor", "tempo", "left", "right", "cursor2"):
+            if last.get(k) is not None:
+                b.transport[k] = last[k]
+    return last
+
+
+def _tempo_map(b: CubaseBridge, beats_per_bar: int = 4, refresh: bool = False, until_bar: Optional[float] = None,
+               end_s: Optional[float] = None, step_s: float = 20.0) -> "TM.TempoMap":
+    """Tempo map of the project, cached for two minutes. Built by moving the cursor and reading the tempo
+    (the transport must be stopped); the cursor is put back afterwards."""
+    cache = getattr(b, "_tempo_cache", None)
+    need_beats = None if until_bar is None else (until_bar - 1) * beats_per_bar
+    if cache and not refresh and time.time() - cache["t"] < 120 and cache["epoch"] == b.epoch and \
+            (need_beats is None or cache["beats"] >= need_beats or cache["complete"]):
+        return cache["map"]
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
+    t0 = _settled_transport(b)
+    cursor_before, fmt = t0.get("cursor"), b.transport.get("cursor_format")
+    mus = _musical_display(b)
+    if mus is not None:
+        disp = "secondary" if mus == "secondary" else None
+
+        def seek_b(beat: float) -> None:
+            bar_ = 1 + int(beat // beats_per_bar)
+            bt = 1 + beat % beats_per_bar
+            pos = TM.format_bars(bar_, bt, beats_per_bar)
+            b.request("time", locator="cursor", value=pos, **({"display": disp} if disp else {}))
+
+        def read_b() -> Optional[float]:
+            st = _settled_transport(b)
+            return st.get("tempo")
+
+        end_beat = need_beats if need_beats is not None else 300.0 * beats_per_bar
+        right = TM.parse_bars(b.transport.get("right"), fmt=fmt) if need_beats is None else None
+        if right:
+            end_beat = (right[0] - 1) * beats_per_bar + (right[1] - 1)
+        tmap = TM.build_by_beats(seek_b, read_b, end_beat)
+        complete = need_beats is None
+        covered = end_beat
+    else:
+        if end_s is None:
+            right_s = TM.parse_seconds(b.transport.get("right"), fmt)
+            end_s = right_s if right_s and right_s > 1 else 900.0
+        if need_beats is not None:  # scan forward until enough beats are covered, no further
+            end_s = max(end_s, 3600.0)
+
+        def seek_s(t: float) -> None:
+            b.request("time", locator="cursor", value=_time_string(b, t))
+
+        def read_s() -> Tuple[Optional[float], Optional[float]]:
+            st = _settled_transport(b)
+            return st.get("tempo"), TM.parse_seconds(st.get("cursor"), fmt)
+
+        tmap = TM.build_by_seconds(seek_s, read_s, end_s, step_s, until_beats=need_beats)
+        complete = need_beats is None
+        covered = tmap.beats_at(end_s) if need_beats is None else need_beats
+    if cursor_before is not None:  # put the cursor back where the user left it
+        try:
+            b.request("time", locator="cursor", value=str(cursor_before))
+        except CubaseError:
+            pass
+    b._tempo_cache = {"t": time.time(), "epoch": b.epoch, "map": tmap, "beats": covered, "complete": complete}
+    return tmap
+
+
 def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1, position: Optional[str] = None,
             beats_per_bar: int = 4) -> str:
-    """Set a locator; uses the secondary display when only it is musical (e.g. primary = timecode)."""
-    if position is None and not _is_musical(b.transport.get("cursor_format")) and \
-            _is_musical(b.transport.get("cursor2_format")) and b.transport.get("cursor2_format"):
-        total16 = max(0, int(round(((bar - 1) * beats_per_bar + (beat - 1)) * 4)))
-        bars_, rem = divmod(total16, beats_per_bar * 4)
-        beats_, six = divmod(rem, 4)
-        pos = f"{bars_ + 1}.{beats_ + 1}.{six + 1}.0"
+    """Set the cursor or a locator by bar/beat or by a raw position string.
+    * A musical display exists (primary, else secondary): the string goes to that display, so Cubase itself
+      resolves bars through the tempo track.
+    * Both displays are time/timecode (e.g. 60 fps): bars are converted with the project's TEMPO MAP (not with the
+      tempo at the cursor), and a "109.1.1.0" string is understood as bars too."""
+    mus = _musical_display(b)
+    if position is not None and bar is None and ":" not in position and TM.is_time_format(b.transport.get("cursor_format")) \
+            and position.count(".") == 3 and position.split(".")[0] in ("0", "00") and len(position.split(".")[1]) == 2:
+        # exactly how Cubase writes its own timecode ('0.04.16.54'): pass it through untouched
+        b.request("time", locator=locator, value=position)
+        return position
+    if position is not None and bar is None:
+        bb = TM.parse_bars(position, beats_per_bar)
+        if bb is not None and mus is None:
+            bar, beat, position = bb[0], bb[1], None  # musical string, but no display takes it: use the map
+        elif bb is not None and mus == "secondary":
+            b.request("time", locator=locator, value=position, display="secondary")
+            return position
+    if position is not None:
+        secs = TM.parse_seconds(position) if ":" in position else None
+        if secs is not None and TM.is_time_format(b.transport.get("cursor_format")):
+            position = _time_string(b, secs)  # '0:02:30.000' -> '0.02.30.00' at 60 fps
+        b.request("time", locator=locator, value=position)
+        return position
+    if bar is None:
+        raise ValueError("give bar or position")
+    if mus == "secondary":
+        pos = TM.format_bars(bar, beat, beats_per_bar)
         b.request("time", locator=locator, value=pos, display="secondary")
         return pos
-    pos = _position_string(b, bar, beat, position, beats_per_bar)
+    if mus == "primary":
+        pos = TM.format_bars(bar, beat, beats_per_bar)
+        b.request("time", locator=locator, value=pos)
+        return pos
+    pos = _time_string(b, _tempo_map(b, beats_per_bar, until_bar=bar + 1).bar_to_seconds(bar, beat, beats_per_bar))
     b.request("time", locator=locator, value=pos)
     return pos
 
@@ -476,12 +812,16 @@ def _locate(b: CubaseBridge, locator: str, bar: Optional[float], beat: float = 1
 def set_position(bar: Optional[float] = None, beat: float = 1, position: Optional[str] = None,
                  locator: str = "cursor") -> Dict[str, Any]:
     """Move the project cursor (or the left/right locator). Use bar (1-based, may be fractional) and beat,
-    or a raw position string in Cubase's primary time format (e.g. "17.1.1.0" or "0:01:30.000").
-    locator: cursor | left | right."""
+    or a position string: "109.1.1.0" is ALWAYS read as bars.beats.16ths.ticks, whatever the display format
+    (it goes to a bars display if one exists, else it is converted through the tempo map); a time string such as
+    "0:03:23.000" goes to the primary display. Tempo changes are followed. locator: cursor | left | right."""
     b = bridge()
     pos = _locate(b, locator, bar, beat, position)
     time.sleep(0.1)
-    return {"set": pos, **get_transport_state.__wrapped__()}
+    out = {"set": pos, **get_transport_state.__wrapped__()}
+    if bar is not None and _musical_display(b) is None:
+        out["converted_with_tempo_map"] = True
+    return out
 
 
 @tool
@@ -629,9 +969,136 @@ def run_selftest(write_tests: bool = True) -> Dict[str, Any]:
             "listen_to_meters works without it")
     except Exception as e:
         rec("audio capture", False, str(e), "install PortAudio / sounddevice")
+    _selftest_v14(b, feats, rec, write_tests)
     fails = [r["test"] for r in results if r["status"] == "FAIL"]
-    return {"summary": "all good" if not fails else f"{len(fails)} problem(s): {', '.join(fails)}",
-            "write_mode": b.write_mode, "results": results}
+    out = {"summary": "all good" if not fails else f"{len(fails)} problem(s): {', '.join(fails)}",
+           "write_mode": b.write_mode, "results": results}
+    try:  # a report file the user can attach to an issue / send back
+        path = _export_dir() / f"neocp_selftest_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        path.write_text(json.dumps({"neocp": __version__, "host": f"{feats.get('app')} {feats.get('app_version')}",
+                                    **out}, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        out["report_file"] = str(path)
+    except Exception as e:
+        out["report_file"] = f"not saved: {e}"
+    return out
+
+
+def _selftest_v14(b: CubaseBridge, feats: Dict[str, Any], rec: Any, write_tests: bool) -> None:
+    """Checks of the 1.4.x features against the running Cubase. Read-only except the tempo-map probe, which
+    moves the cursor and puts it back (only with write_tests)."""
+    def run(name: str, fn: Any, fix: str = "") -> Any:
+        try:
+            ok, detail, val = fn()
+            rec(name, ok, detail, fix)
+            return val
+        except CubaseError as e:
+            rec(name, False, str(e), fix)
+        except Exception as e:  # a bug in the new code must show up in the report, not abort it
+            rec(name, False, f"{type(e).__name__}: {e}", "send this report")
+        return None
+
+    if not feats.get("direct_access"):
+        rec("1.4 features", None, "DirectAccess not available: bulk reads, chains and units need Cubase 13.0.50+")
+        return
+
+    def bulk():
+        r = get_param_all_channels.__wrapped__(tags=[1025], limit=400)
+        return (r["channels"] > 0, f"{r['channels']} channels in {r['requests']} request(s); e.g. "
+                + ", ".join(f"{x['name']}={list(x['values'].values())[:1]}" for x in r["rows"][:3]), r)
+    bulk_r = run("bulk read (volume of every channel)", bulk, "script out of date? run neocp-install and Reload Scripts")
+
+    def types():
+        r = get_param_all_channels.__wrapped__(tags=[4102], limit=400)
+        shown = [x for x in r["rows"] if x["values"] and any(v for v in x["values"].values())]
+        return (bool(shown), f"output routing readable on {len(shown)} of {r['channels']} channels "
+                + (f"(e.g. {shown[0]['name']} -> {list(shown[0]['values'].values())[0]})" if shown else ""), None)
+    run("bulk read (output routing, tag 4102)", types)
+
+    rows = (bulk_r or {}).get("rows") or []
+    audio_row = next((x for x in rows if "Audio" in str(x.get("type"))), rows[0] if rows else None)
+    if audio_row:
+        def addr():
+            _, oid, info = R.resolve_object(b, audio_row["name"], "mixconsole")
+            return (oid == audio_row["id"], f"'{audio_row['name']}' resolved to id {oid}", None)
+        run("address a channel by name", addr)
+        uid = audio_row.get("uid")
+        if uid:
+            def by_uid():
+                _, oid, _ = R.resolve_object(b, f"uid:{uid}", "mixconsole")
+                return (oid == audio_row["id"], f"uid resolves to id {oid}", None)
+            run("address a channel by uid", by_uid)
+
+    def chain():
+        best = None
+        for x in rows[:80]:
+            if "Audio" not in str(x.get("type")) and "Group" not in str(x.get("type")):
+                continue
+            r = get_chain.__wrapped__(x["id"])  # by id: names can repeat (two channels called 'veu 2')
+            names = [sl.get("plugin") for sl in r.get("plugins", []) if sl.get("plugin")]
+            if names:
+                best = (x["name"], r, names)
+                break
+        if not best:
+            return (None, "no channel with inserted plug-ins found among the first 80", None)
+        cont = best[1].get("container") or {}
+        objs = [p_.get("object_id") for p_ in best[1].get("plugins", [])[:3]]
+        return (True, f"'{best[0]}': " + ", ".join(map(str, best[2][:6])) + f" (container '{cont.get('title')}' found by "
+                f"{cont.get('how')}; plug-in object ids {objs})", None)
+    run("insert chain of a channel", chain, "the insert container was not found: send this report")
+
+    def send():
+        if not audio_row:
+            return (None, "no channel", None)
+        r = send_destination.__wrapped__(audio_row["name"])
+        return (None, "exposed: " + json.dumps(r, default=str)[:160] if r.get("exposed") else
+                "not exposed by this Cubase (expected)", None)
+    run("send destination probe", send)
+
+    def perf():
+        r = performance_probe.__wrapped__()
+        return (None, "found: " + json.dumps(r["found"][:3], default=str) if r.get("exposed") else
+                "Cubase's performance meter is not exposed (expected): use system_load", None)
+    run("performance meter probe", perf)
+
+    def load():
+        r = system_load.__wrapped__(top=3, sample_s=0.3)
+        cub = [x for x in r["audio_related"] if "cubase" in x["name"].lower()]
+        return (bool(cub), f"CPU {r['cpu_percent_total']}%, Cubase " + (f"{cub[0]['cpu_percent_of_machine']}% / "
+                f"{cub[0]['memory_mb']} MB" if cub else "NOT visible from the server") + f"; {r['verdict'][0]}", None)
+    run("system load (Cubase process visible)", load, "the NeoCP server must run on the same PC as Cubase; pip install psutil")
+
+    def health():
+        h = b.health(probe=True)
+        return (h.get("status") == "ok", f"{h.get('status')}; round trip {h.get('ping_ms')} ms", None)
+    run("bridge health", health)
+
+    def playing():
+        r = b.is_playing(0.2)
+        return (r["flag"] is None or r["flag"] == r["playing"], f"playing={r['playing']} flag={r['flag']} "
+                f"stale={r['flag_stale']}", None)
+    run("transport flag vs cursor movement", playing)
+
+    if write_tests:
+        def tmap():
+            if b.is_playing(0.1)["playing"]:
+                return (None, "skipped: the transport is running (stop it to probe the tempo map)", None)
+            before = b.transport.get("cursor")
+            r = get_tempo_map.__wrapped__(refresh=True)
+            _settled_transport(b, want=before, timeout=1.0)
+            same = before is None or b.transport.get("cursor") == before
+            return (same, f"displays {r['display']}; {'constant' if r['constant'] else str(r['changes']) + ' tempo change(s)'} "
+                    f"{r['bpm_min']}-{r['bpm_max']} BPM; cursor {'restored' if same else 'NOT restored: ' + str(before) + ' -> ' + str(b.transport.get('cursor'))}", None)
+        run("tempo map probe (moves and restores the cursor)", tmap, "send this report: the time strings of your display format")
+
+        def pos():
+            before = b.transport.get("cursor")
+            r = set_position.__wrapped__(bar=9)
+            moved = b.transport.get("cursor")
+            b.request("time", locator="cursor", value=str(before))  # raw: put back exactly what Cubase showed
+            return (moved != before, f"set_position(bar=9): cursor {before} -> {moved} "
+                    f"({'converted with the tempo map' if r.get('converted_with_tempo_map') else 'bars display'}); "
+                    "check it is bar 9 in Cubase, then it was put back", None)
+        run("set_position(bar=9) lands on bar 9 (check in Cubase)", pos)
 
 
 # ============================================================ track mixer
@@ -695,18 +1162,7 @@ def set_send(track: TrackRef, send_slot: int, level_db: Optional[float] = None, 
             "level": _val(b, f"{sp}.level"), "pre_fader": _flag(b, f"{sp}.prepost")}
 
 
-@tool
-def mixer_overview() -> Dict[str, Any]:
-    """Compact mixer table of all mirrored tracks (volume dB, pan, M/S/R) plus live meters."""
-    b = bridge()
-    meters = {}
-    try:
-        for sid, v in b.request("meters")["slots"]:
-            k = b.key_of(sid)
-            if k:
-                meters[k] = v
-    except CubaseError:
-        pass
+def _mixer_rows(b: CubaseBridge, meters: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows = []
     for c in b.bank_channels():
         pre = f"ch{c['bank_slot']}"
@@ -714,7 +1170,49 @@ def mixer_overview() -> Dict[str, Any]:
                      "pan": b.display(f"{pre}.pan"), "mute": _flag(b, f"{pre}.mute"), "solo": _flag(b, f"{pre}.solo"),
                      "arm": _flag(b, f"{pre}.rec"), "meter": meters.get(f"{pre}.meter"),
                      "peak": meters.get(f"{pre}.meterpeak"), "clip": meters.get(f"{pre}.meterclip")})
-    return {"tracks": rows}
+    return rows
+
+
+def _read_meters(b: CubaseBridge) -> Dict[str, Any]:
+    meters: Dict[str, Any] = {}
+    try:
+        for sid, v in b.request("meters")["slots"]:
+            k = b.key_of(sid)
+            if k:
+                meters[k] = v
+    except CubaseError:
+        pass
+    return meters
+
+
+@tool
+def mixer_overview(page: Optional[int] = None, all_pages: bool = False) -> Dict[str, Any]:
+    """Compact mixer table (volume dB, pan, M/S/R, live meters). Cubase mirrors the mixer in pages of
+    bank_size tracks (32): by default the current page is returned. page=N moves to that page first;
+    all_pages=True walks every page (the bank is put back where it was) and returns all tracks."""
+    b = bridge()
+    start_page = b.bank_offset // b.bank_size
+    if all_pages:
+        rows: List[Dict[str, Any]] = []
+        pg = 0
+        while True:
+            moved = b.move_bank(pg)
+            if moved < pg:
+                break
+            page_rows = _mixer_rows(b, _read_meters(b))
+            if not page_rows:
+                break
+            rows += page_rows
+            pg += 1
+        b.move_bank(start_page)
+        return {"pages": pg, "page_size": b.bank_size, "tracks": rows}
+    if page is not None and page != start_page:
+        moved = b.move_bank(int(page))
+        if moved < int(page):
+            raise CubaseError(f"page {page} does not exist: the last page is {moved}")
+    cur = b.bank_offset // b.bank_size
+    return {"page": cur, "page_size": b.bank_size, "tracks": _mixer_rows(b, _read_meters(b)),
+            "hint": "more tracks? call mixer_overview(page=N) or mixer_overview(all_pages=True)"}
 
 
 @tool
@@ -1032,14 +1530,21 @@ def set_strip_module(module: str, track: Optional[TrackRef] = None, active: Opti
 @tool
 def set_insert_state(slot: int, track: Optional[TrackRef] = None, active: Optional[bool] = None,
                      bypass: Optional[bool] = None, open_editor: Optional[bool] = None) -> Dict[str, Any]:
-    """Insert slot (0-15) of a track: activate/deactivate, bypass, open/close the plug-in window."""
+    """Insert slot (0-15) of a track: activate/deactivate, bypass, open/close the plug-in window.
+    BYPASS IS NOT DEACTIVATE: a bypassed plug-in still processes (and costs CPU) in many plug-ins; to free CPU
+    use active=False (the slot's power switch). The answer says which one was changed and warns when you ask
+    for a bypass to save CPU."""
     b = bridge()
     tgt = _target(b, track)
     pre = f"sel.ins{int(slot)}"
     for k, v in (("on", active), ("bypass", bypass), ("edit", open_editor)):
         if v is not None:
             b.set_and_wait(f"{pre}.{k}", 1.0 if v else 0.0)
-    return {"track": tgt.get("name"), "slot": slot, **_plugin(b, pre)}
+    out = {"track": tgt.get("name"), "slot": slot, **_plugin(b, pre)}
+    if bypass is True and active is None:
+        out["note"] = ("bypass only bypasses the sound: the plug-in may keep using CPU. To release the CPU "
+                       "use active=False (deactivate).")
+    return out
 
 
 @tool
@@ -1091,37 +1596,195 @@ def explore_host_objects(root: str = "selected", object_id: Optional[int] = None
 
 @tool
 def find_host_objects(query: str = "", root: str = "selected", track: Optional[TrackRef] = None,
-                      depth: int = 6, limit: int = 40) -> Dict[str, Any]:
-    """Search the DirectAccess object tree by title/type (e.g. a plug-in name like 'Compressor', 'Insert', 'EQ')."""
+                      depth: int = 6, limit: int = 40, max_nodes: int = 2000) -> Dict[str, Any]:
+    """Search the DirectAccess object tree by title/type (e.g. a plug-in name like 'Compressor', 'Insert', 'EQ').
+    The search visits at most max_nodes objects (default 2000, raise it for projects with ~200 channels):
+    `complete` says whether the whole tree was searched; when it is false the answer is INCOMPLETE ('stopped_by':
+    'max_nodes' or 'limit') and a warning says what to do."""
     b = bridge()
     if track is not None:
         _select(b, track)
-    return b.request("da_find", root=root, query=query, depth=depth, limit=limit, timeout=15)
+    r = b.request("da_find", root=root, query=query, depth=depth, limit=limit, max_nodes=int(max_nodes), timeout=30)
+    if r.get("complete") is False:
+        if r.get("stopped_by") == "max_nodes":
+            r["warning"] = (f"INCOMPLETE: the search stopped after {r.get('visited')} nodes with {r.get('unvisited')} "
+                            "still unvisited. Raise max_nodes, lower depth, or search a smaller subtree.")
+        else:
+            r["warning"] = f"limit={limit} reached: there may be more matches (raise limit)."
+    return r
+
+
+# Cubase parameter titles follow the UI language: the same control is "Mute" in English and "Enmudecer" in Spanish.
+# A title filter is therefore expanded with the other language's word (and German for the common ones).
+_TITLE_WORDS = [
+    ("mute", "enmudecer", "stummschalten"), ("solo", "solo", "solo"), ("volume", "volumen", "lautstärke"),
+    ("level", "nivel", "pegel"), ("output", "salida", "ausgang"), ("input", "entrada", "eingang"),
+    ("read", "leer", "lesen"), ("write", "escribir", "schreiben"), ("automation", "automatización", "automation"),
+    ("gain", "ganancia", "gain"), ("pan", "panorama", "pan"), ("threshold", "umbral", "schwellwert"),
+    ("attack", "ataque", "attack"), ("release", "liberación", "release"), ("frequency", "frecuencia", "frequenz"),
+    ("solo defeat", "anular solo", "solo aufheben"), ("meter", "medidor", "meter"), ("peak", "pico", "spitze"),
+    ("insert", "inserción", "insert"), ("send", "envío", "send"), ("phase", "fase", "phase"),
+    ("width", "ancho", "breite"), ("bypass", "bypass", "bypass"), ("monitor", "monitor", "monitor"),
+]
+
+
+def _title_filters(text: Optional[str]) -> Optional[List[str]]:
+    """The filter text plus its translations (None when there is no filter)."""
+    if not text:
+        return None
+    t = str(text).strip().lower()
+    out = [t]
+    for words in _TITLE_WORDS:
+        for w in words:
+            if w and w in t:
+                for other in words:
+                    if other != w:
+                        v = t.replace(w, other)
+                        if v not in out:
+                            out.append(v)
+    return out
+
+
+REF_HELP = ("object_id: a host object id (int, as before) or a NAME that stays valid when Cubase renumbers objects: "
+            "'Lead Vocal' (mixer channel), 'uid:<uid>', or 'Lead Vocal/Pro-Q 3' (insert plug-in of that channel; "
+            "add #2 for the second match). Names are looked up in the 'mixconsole' root.")
+
+TAG_READ_AUTOMATION = 4014
+AUTOMATABLE_CHANNEL_TAGS = {1025, 1027, 1028}  # volume, mute, solo: ignored while the channel is in Read mode
+
+
+def _num(display: Any, units: Optional[str] = None) -> Optional[float]:
+    if display is None:
+        return None
+    text = f"{display} {units}".strip() if units else str(display)
+    return _parse_number(text)
+
+
+def _reread(b: CubaseBridge, root: str, object_id: int, tag: int, res: Dict[str, Any], settle: float = 0.1) -> None:
+    """Replace the answer of a write by an independent re-read of the parameter. The value returned right
+    after a write can be the echo of what was just written; the state that counts is what Cubase holds a
+    moment later. Adds value_source and, for on/off flags, 'on'."""
+    time.sleep(settle)
+    try:
+        res.update(b.request("da_get", root=root, object_id=object_id, tag=tag, timeout=5))
+        res["value_source"] = f"re-read {int(settle * 1000)} ms after the write"
+    except CubaseError:
+        res["value_source"] = "write echo (the re-read failed)"
+    if res.get("value") is not None and root == "mixconsole" and tag in (1027, 1028, 4014):
+        res["on"] = bool(res["value"] > 0.5)
+
+
+def _write_gap(res: Dict[str, Any], value: Optional[float], display: Optional[str], plain: bool) -> Optional[str]:
+    """Describe how a written parameter differs from what was asked, or None when it matches."""
+    got_v, got_d, units = res.get("value"), res.get("display"), res.get("units")
+    if display is not None or plain:
+        target = _num(display) if display is not None else (None if value is None else float(value))
+        got = _num(got_d, units)
+        if target is None or got is None or got in (float("inf"), float("-inf")) or target in (float("inf"), float("-inf")):
+            return None
+        if abs(got - target) > max(0.05, abs(target) * 0.01):
+            return f"asked for {display if display is not None else value}, Cubase now shows {got_d} {units or ''}".strip()
+        return None
+    if value is not None and got_v is not None:
+        want = min(1.0, max(0.0, float(value)))
+        if abs(got_v - want) > 0.002:
+            return f"asked for normalized {round(want, 4)}, parameter is {got_v} (shows {got_d} {units or ''})".strip()
+    return None
+
+
+def _write_warnings(b: CubaseBridge, root: str, object_id: int, tag: int, res: Dict[str, Any],
+                    value: Optional[float] = None, display: Optional[str] = None, plain: bool = False) -> List[str]:
+    """Warnings for a parameter write that did not land as requested (clamped, snapped, ignored by automation)."""
+    gap = _write_gap(res, value, display, plain)
+    if gap is None:
+        return []
+    time.sleep(0.06)  # the host may apply the change a moment later: look again before complaining
+    try:
+        res.update(b.request("da_get", root=root, object_id=object_id, tag=tag, timeout=5))
+    except CubaseError:
+        pass
+    gap = _write_gap(res, value, display, plain)
+    if gap is None:
+        return []
+    warns = [f"The written value did not stick: {gap}."]
+    if root == "mixconsole" and tag in AUTOMATABLE_CHANNEL_TAGS:
+        try:
+            ra = b.request("da_get", root=root, object_id=object_id, tag=TAG_READ_AUTOMATION, timeout=5)
+            if (ra.get("value") or 0) > 0.5:
+                warns.append("This channel is in automation Read mode, so Cubase ignores manual writes to it. "
+                             "Turn Read off, or change a plug-in parameter (e.g. an output/gain control) instead.")
+        except CubaseError:
+            pass
+    gv = res.get("value")
+    if gv is not None and (gv <= 0.0005 or gv >= 0.9995) and not warns[1:]:
+        warns.append("The value sits at an end of the parameter's range: it was probably clamped. "
+                     "Check the scale (see set_object_parameter_units).")
+    elif not warns[1:]:
+        warns.append("Cubase changed the value: the parameter may move in fixed steps or have a narrower range.")
+    return warns
 
 
 @tool
-def get_object_parameters(object_id: int, root: str = "selected", filter: Optional[str] = None,
-                          offset: int = 0, limit: int = 64, full: bool = False) -> Dict[str, Any]:
+def get_object_parameters(object_id: Union[int, str], root: str = "selected", filter: Optional[str] = None,
+                          offset: int = 0, limit: int = 64, full: bool = False, exact: bool = False,
+                          sort: str = "tag") -> Dict[str, Any]:
     """List the parameters of a host object (e.g. a plug-in found with find_host_objects): tag, title,
-    normalized value, display value + units. filter matches parameter titles (e.g. 'threshold')."""
-    return bridge().request("da_params", root=root, object_id=object_id, filter=filter, offset=offset,
-                            limit=limit, full=full, timeout=15)
+    normalized value, display value + units. filter matches parameter titles (e.g. 'threshold'; the English,
+    Spanish and German title of common controls are tried together: 'mute' also finds 'Enmudecer'; when nothing
+    matches the answer says so and lists the real titles); exact=True
+    matches the whole title only ('Band 4 Gain' does not also return 'Band 4 Gain Mode'). Within the page the
+    parameters are sorted by tag (sort='tag', default; sort='title' or 'none' for Cubase's own order), so
+    plug-ins whose native order is scrambled (Pro-Q 3) read predictably: band n lives at tags 4201+13(n-1)...
+    object_id: a host object id (int), or a name that survives Cubase renumbering: 'Lead Vocal' (channel),
+    'uid:<uid>', 'Lead Vocal/Pro-Q 3' (insert plug-in; #2 for the second match)."""
+    b = bridge()
+    root, oid, info = R.resolve_object(b, object_id, root)
+    variants = _title_filters(filter)
+    res = b.request("da_params", root=root, object_id=oid, filters=variants, offset=offset, limit=limit, full=full,
+                    timeout=15, **({"exact": True} if exact else {}))
+    prms = res.get("params") or []
+    if variants and not prms and offset == 0:
+        # an empty list is NOT "off": say that nothing matched and show what the object calls its parameters
+        every = b.request("da_params", root=root, object_id=oid, limit=60, timeout=15).get("params") or []
+        res["warning"] = (f"0 parameters match {variants} (also tried the English/Spanish/German title). This is NOT "
+                          "the parameter being off: the title is different in this Cubase language.")
+        res["available_titles"] = [{"tag": x.get("tag"), "title": x.get("title")} for x in every[:60]]
+    if sort == "tag":
+        prms.sort(key=lambda x: (x.get("tag") is None, x.get("tag")))
+    elif sort == "title":
+        prms.sort(key=lambda x: str(x.get("title") or "").lower())
+    if info:
+        res["resolved"] = {**info, "root": root, "object_id": oid}
+    return res
 
 
 @tool
-def set_object_parameter(object_id: int, tag: int, value: Optional[float] = None, display: Optional[str] = None,
-                         plain: bool = False, root: str = "selected") -> Dict[str, Any]:
+def set_object_parameter(object_id: Union[int, str], tag: int, value: Optional[float] = None,
+                         display: Optional[str] = None, plain: bool = False, root: str = "selected") -> Dict[str, Any]:
     """Set a host-object/plug-in parameter: value = normalized 0..1 (or plain units when plain=True, API 1.3),
-    or display = text as Cubase would display it (e.g. '-12 dB', '2.5 ms')."""
+    or display = text as Cubase would display it (e.g. '-12 dB', '2.5 ms').
+    Returns "warnings" when the value did not land as asked (clamped to the range, snapped to steps, or ignored
+    because the channel is in automation Read mode). To set real units without computing normalized values use
+    set_object_parameter_units. object_id: int id, or a name ('Lead Vocal', 'uid:..', 'Lead Vocal/Pro-Q 3')."""
     if value is None and display is None:
         raise ValueError("give value or display")
-    return bridge().request("da_set", root=root, object_id=object_id, tag=tag, value=value, display=display, plain=plain)
+    b = bridge()
+    root, oid, info = R.resolve_object(b, object_id, root)
+    res = b.request("da_set", root=root, object_id=oid, tag=tag, value=value, display=display, plain=plain)
+    _reread(b, root, oid, tag, res)
+    warns = _write_warnings(b, root, oid, tag, res, value, display, plain)
+    if info:
+        res["resolved"] = {**info, "root": root, "object_id": oid}
+    if warns:
+        res["warnings"] = warns
+    return res
 
 
 @tool
 def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = None, display: Optional[str] = None,
                          track: Optional[TrackRef] = None) -> Dict[str, Any]:
-    """Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title."""
+    """Convenience: find a plug-in on the (selected) track by name and set one parameter by (partial) title.
+    Returns "warnings" when the value did not land as asked."""
     b = bridge()
     if track is not None:
         _select(b, track)
@@ -1135,7 +1798,11 @@ def set_plugin_parameter(plugin: str, parameter: str, value: Optional[float] = N
         raise CubaseError(f"parameter '{parameter}' not found in '{obj.get('title')}'")
     p = params[0]
     res = b.request("da_set", root="selected", object_id=obj["id"], tag=p["tag"], value=value, display=display)
-    return {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    out = {"plugin": obj.get("title"), "object_id": obj["id"], "parameter": p.get("title"), "result": res}
+    warns = _write_warnings(b, "selected", obj["id"], p["tag"], res, value, display)
+    if warns:
+        out["warnings"] = warns
+    return out
 
 
 @tool
@@ -1170,6 +1837,265 @@ def load_plugin(slot_object_id: int, plugin_uid: Optional[str] = None, plugin_na
 def remove_plugin(slot_object_id: int) -> Dict[str, Any]:
     """Empty a plug-in slot (Cubase 15+)."""
     return bridge().request("da_reset_plugin", root="selected", object_id=slot_object_id)
+
+
+# ============================================================ bulk reads, chains, real units
+
+@tool
+def get_param_all_channels(parameter: Optional[str] = None, tags: Optional[List[int]] = None,
+                           types: Optional[List[str]] = None, names: Optional[List[str]] = None,
+                           root: str = "mixconsole", limit: int = 400, full: bool = False) -> Dict[str, Any]:
+    """Read ONE parameter of EVERY mixer channel in a few requests (instead of one call per channel).
+    parameter = title substring (e.g. 'Salida' / 'Output', 'Volumen'), and/or tags=[4102] for exact tags.
+    types filters by channel type substring (e.g. ['AudioChannel','GroupChannel','FxChannel']), names by
+    channel title substring. Returns one row per channel with the display value of the parameter, e.g. its
+    output routing. Requests are paced so Cubase is never flooded. full=True also returns normalized values.
+    Common channel tags: volume 1025, mute 1027, solo 1028, output 4102, read automation 4014."""
+    if not parameter and not tags:
+        raise ValueError("give parameter (title substring) and/or tags")
+    b = bridge()
+    rows: List[Dict[str, Any]] = []
+    off, pages = 0, 0
+    while len(rows) < limit:
+        r = b.request("da_channels", root=root, offset=off, limit=min(40, limit - len(rows)),
+                      filters=_title_filters(parameter), tags=tags, types=types, names=names, params_limit=4, timeout=20)
+        pages += 1
+        for c in r.get("channels", []):
+            vals: Dict[str, Any] = {}
+            for prm in c.get("params", []):
+                key = prm.get("title") or str(prm.get("tag"))
+                shown = f"{prm.get('display')} {prm.get('units') or ''}".strip() if prm.get("display") is not None else None
+                vals[key] = ({"display": shown, "value": prm.get("value"), "tag": prm.get("tag")} if full else shown)
+            rows.append({"name": c.get("title"), "type": c.get("type"), "id": c.get("id"), "uid": c.get("uid"),
+                         "values": vals})
+        if not r.get("more") or not r.get("channels"):
+            break
+        off = r["next_offset"]
+    out: Dict[str, Any] = {"channels": len(rows), "requests": pages, "truncated": len(rows) >= limit, "rows": rows}
+    if rows and not any(r["values"] for r in rows):
+        out["warning"] = (f"no channel reported a parameter matching {_title_filters(parameter) or tags}: an empty "
+                          "answer is NOT 'off'. Try tags=[...] (language independent) or another title.")
+    return out
+
+
+@tool
+def get_chain(channel: Union[int, str], include_params: bool = True, max_params: int = 8,
+              params_filter: Optional[List[str]] = None, container_id: Optional[int] = None) -> Dict[str, Any]:
+    """The whole insert chain of a mixer channel in ONE call: slot, plug-in name, uid, bypass state and the
+    first few parameters (or those matching params_filter titles, e.g. ['gain','threshold']) with their display
+    values. channel = name ('Lead Vocal'), 'uid:<uid>' or host object id. The insert container is found
+    automatically (container_id overrides it). Follow up with get_object_parameters('Channel/Plugin') for all
+    the parameters of one plug-in."""
+    b = bridge()
+    ch = R.resolve_channel(b, channel)
+    res = b.request("da_chain", root="mixconsole", object_id=ch["id"], include_params=include_params,
+                    max_params=max_params, params_filter=params_filter, container_id=container_id, timeout=30)
+    slots = []
+    for s in res.get("slots", []):
+        item: Dict[str, Any] = {"slot": s.get("slot"), "plugin": s.get("name") or None,
+                                "object_id": s.get("plugin_id") or s.get("id"), "slot_object_id": s.get("slot_id") or s.get("id"),
+                                "uid": s.get("uid")}
+        if s.get("activate"):
+            item["activate"] = {"title": s["activate"].get("title"), "display": s["activate"].get("display"),
+                                "tag": s["activate"].get("tag")}
+        if s.get("empty"):
+            item["empty"] = True
+        if s.get("bypassed") is not None:
+            item["bypassed"] = s["bypassed"]
+        if s.get("bypass"):
+            item["bypass_display"] = s["bypass"].get("display")
+        if s.get("params"):
+            item["params"] = {p.get("title"): (f"{p.get('display')} {p.get('units') or ''}".strip()) for p in s["params"]}
+            item["param_tags"] = {p.get("title"): p.get("tag") for p in s["params"]}
+        slots.append(item)
+    out = {"channel": (res.get("channel") or {}).get("title") or ch.get("title"), "channel_id": ch["id"],
+           "container": res.get("container"), "plugins": [s for s in slots if not s.get("empty")],
+           "empty_slots": [s["slot"] for s in slots if s.get("empty")]}
+    if res.get("warnings"):
+        out["warnings"] = res["warnings"]
+    return out
+
+
+def _unit_from_display(units: Optional[str]) -> Optional[str]:
+    u = (units or "").strip().lower()
+    return {"db": "db", "hz": "hz", "khz": "hz", "ms": "ms", "s": "ms", "%": "pct"}.get(u)
+
+
+def _search_by_display(write, check, result: Dict[str, Any], meta: Dict[str, Any], target: float,
+                       tol: float) -> tuple:
+    """Find the normalized value whose DISPLAY equals target. Starts from the current value and moves toward
+    the target (never sweeping the whole range, so there is no jump to the extremes while audio plays)."""
+    cur = meta.get("value")
+    cur_d = _num(meta.get("display"), meta.get("units"))
+    if cur is None or cur_d is None or cur_d in (float("inf"), float("-inf")):
+        return False, "The parameter's display is not numeric, so its real units cannot be searched."
+    step = 0.02
+    probe = cur + step if cur <= 0.98 else cur - step
+    pd = _num(write(probe).get("display"), meta.get("units"))
+    if pd is None or pd == cur_d:
+        return False, "Changing the parameter does not change its display: cannot search in real units."
+    rising = (pd > cur_d) == (probe > cur)  # does the display grow with the normalized value?
+    x_prev, d_prev, x, d = cur, cur_d, probe, pd
+    # walk toward the target with growing steps until the target is bracketed
+    for _ in range(30):
+        if abs(d - target) <= tol * 0.5:
+            return check(write(x)), None
+        want_up = (target > d) == rising
+        if (target - d) * (target - d_prev) <= 0:  # target between previous and current sample
+            break
+        nx = x + (step if want_up else -step)
+        step *= 2
+        if nx >= 1.0 or nx <= 0.0:
+            nx = min(1.0, max(0.0, nx))
+            if nx == x:
+                return False, f"Target {target:g} is outside what the parameter can show (nearest: {d:g})."
+        x_prev, d_prev = x, d
+        x = nx
+        nd = _num(write(x).get("display"), meta.get("units"))
+        if nd is None:
+            return False, "Display stopped being numeric during the search."
+        d = nd
+    lo, hi = (x_prev, x) if x_prev < x else (x, x_prev)
+    for _ in range(18):
+        mid = (lo + hi) / 2
+        res = write(mid)
+        got = _num(res.get("display"), res.get("units"))
+        result.update(res)
+        if got is None:
+            return False, "Display stopped being numeric during the search."
+        if abs(got - target) <= tol * 0.5:
+            break
+        if (got < target) == rising:
+            lo = mid
+        else:
+            hi = mid
+    return check(result), None
+
+
+@tool
+def set_object_parameter_units(object_id: Union[int, str], tag: int, value: float, unit: Optional[str] = None,
+                               root: str = "selected") -> Dict[str, Any]:
+    """Set a plug-in/host parameter in REAL units (dB, Hz, kHz, ms, s, %) without computing normalized values.
+    Uses a built-in table of scales for common plug-ins (Pro-Q 3 band gain/frequency/output, Pro-L 2 gain,
+    Pro-C 2 threshold, Blue Cat's Gain), then Cubase's own plain-value conversion (Cubase 15+), then a search on
+    the displayed number. Every result is verified against Cubase's display; the answer says which method worked,
+    what is displayed and the deviation from the request, and warns when the target could not be reached (e.g. out of range).
+    object_id: int id, or a name ('Lead Vocal/Pro-Q 3'). Find tags with get_object_parameters or get_chain."""
+    b = bridge()
+    root, oid, info = R.resolve_object(b, object_id, root)
+    target, uname = SC.canonical_unit(float(value), unit)
+    meta = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=8)
+    nodes = b.request("da_nodes", root=root, ids=[oid], timeout=5).get("nodes", [{}])
+    plugin = (nodes[0] or {}).get("title")
+    ptitle = meta.get("title")
+    if uname is None:
+        uname = _unit_from_display(meta.get("units"))
+    tol = SC.tolerance(uname, target)
+    tried: List[str] = []
+    warnings: List[str] = []
+    result: Dict[str, Any] = {}
+
+    def check(res: Dict[str, Any]) -> bool:
+        got = _num(res.get("display"), res.get("units"))
+        result.update(res)
+        return got is not None and got not in (float("inf"), float("-inf")) and abs(got - target) <= tol
+
+    def write(v: float, **kw: Any) -> Dict[str, Any]:
+        r_ = b.request("da_set", root=root, object_id=oid, tag=tag, value=min(1.0, max(0.0, v)), **kw)
+        _reread(b, root, oid, tag, r_, settle=0.06)
+        return r_
+
+    method = None
+    scale = SC.find_scale(plugin, ptitle, tag)
+    if scale and (uname is None or scale.unit == uname):
+        if not scale.lo - 1e-9 <= target <= scale.hi + 1e-9:
+            warnings.append(f"{target:g} {scale.unit} is outside the range of this parameter "
+                            f"({scale.lo:g}..{scale.hi:g}); it will be clamped.")
+        tried.append("table")
+        if check(write(scale.to_norm(target))):
+            method = "table"
+    if method is None:
+        tried.append("plain")
+        try:
+            res = b.request("da_set", root=root, object_id=oid, tag=tag, value=target, plain=True)
+            _reread(b, root, oid, tag, res, settle=0.06)
+            if check(res):
+                method = "plain"
+        except CubaseError:
+            pass  # API < 1.3 or not supported for this parameter
+    if method is None:
+        tried.append("search")
+        found_ok, why = _search_by_display(write, check, result, meta, target, tol)
+        if found_ok:
+            method = "search"
+        elif why:
+            warnings.append(why)
+    got = _num(result.get("display"), result.get("units"))
+    out: Dict[str, Any] = {"requested": f"{target:g} {uname or ''}".strip(), "method": method or "none",
+                           "tried": tried, "normalized": result.get("value"),
+                           "display": f"{result.get('display')} {result.get('units') or ''}".strip(),
+                           "parameter": ptitle, "plugin": plugin}
+    if got is not None and got not in (float("inf"), float("-inf")):
+        out["deviation"] = round(got - target, 3)
+    if method is None:
+        orig = meta.get("value")
+        if orig is not None:  # leave the parameter where it was rather than at a failed probe value
+            try:
+                write(float(orig))
+                out["restored_original"] = True
+            except CubaseError:
+                pass
+        warnings.append(f"Could not reach {target:g} {uname or ''}: Cubase showed {out['display']} (original value restored).")
+        if root == "mixconsole" and tag in AUTOMATABLE_CHANNEL_TAGS:
+            try:
+                ra = b.request("da_get", root=root, object_id=oid, tag=TAG_READ_AUTOMATION, timeout=5)
+                if (ra.get("value") or 0) > 0.5:
+                    warnings.append("This channel is in automation Read mode: Cubase ignores manual writes to it.")
+            except CubaseError:
+                pass
+    if info:
+        out["resolved"] = {**info, "root": root, "object_id": oid}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+@tool
+def send_destination(channel: Union[int, str], send_slot: int = 0, destination: Optional[str] = None) -> Dict[str, Any]:
+    """Probe/set where a send of a mixer channel goes (e.g. which FX channel). DirectAccess may not expose the
+    destination of a send; this tool looks for a destination-like parameter in the send object and reports what
+    it found. With destination='FX Reverb' it tries to set it (by display name) and verifies the result. If the
+    host does not expose it, the answer says so (the send destination can then only be changed in Cubase)."""
+    b = bridge()
+    ch = R.resolve_channel(b, channel)
+    found = b.request("da_find", root="mixconsole", object_id=ch["id"], query="send", depth=5, limit=40, timeout=20)
+    nodes = found.get("found", [])
+    cands = []
+    for n in nodes:
+        if not n.get("params"):
+            continue
+        prm = b.request("da_params", root="mixconsole", object_id=n["id"], filter="dest", limit=6, timeout=10)["params"]
+        prm += [p for p in b.request("da_params", root="mixconsole", object_id=n["id"], filter="destino", limit=6,
+                                     timeout=10)["params"] if p not in prm]
+        for p in prm:
+            cands.append({"object_id": n["id"], "object": n.get("title"), "tag": p.get("tag"),
+                          "parameter": p.get("title"), "display": p.get("display")})
+    out: Dict[str, Any] = {"channel": ch.get("title"), "send_objects_found": len(nodes),
+                           "destination_parameters": cands}
+    if not cands:
+        out["exposed"] = False
+        out["note"] = ("No destination parameter was found in the send objects: Cubase's DirectAccess does not "
+                       "expose the send destination on this version. Set it in Cubase (send slot menu).")
+        return out
+    out["exposed"] = True
+    if destination is None:
+        return out
+    pick = cands[min(max(send_slot, 0), len(cands) - 1)]
+    res = b.request("da_set", root="mixconsole", object_id=pick["object_id"], tag=pick["tag"], display=destination)
+    out["set"] = {**pick, "result_display": res.get("display")}
+    if destination.casefold() not in str(res.get("display") or "").casefold():
+        out["warnings"] = [f"Asked for '{destination}', Cubase shows '{res.get('display')}'."]
+    return out
 
 
 # ============================================================ control room
@@ -1488,17 +2414,36 @@ def _bars_from_seconds(sec: float, bpm: float, start_bar: float = 1.0, beats_per
     return round(start_bar + sec / (60.0 / bpm * beats_per_bar), 2)
 
 
+def _audio_health(rep: Dict[str, Any], audio: Any, sr: int, playing: Optional[bool]) -> None:
+    """Flag audio-engine dropouts / suspicious silence in a capture (overloaded ASIO-Guard or CPU)."""
+    from . import audio as A
+    d = A.detect_dropouts(audio, sr)
+    rep["dropouts"] = {k: d[k] for k in ("count", "silent_s", "gaps")}
+    rep["silence_ratio"] = d["silence_ratio"]
+    warns = rep.setdefault("warnings", [])
+    if d["count"] >= 3 or d["silent_s"] > 0.25:
+        warns.append(f"{d['count']} dropouts of digital silence ({d['silent_s']} s in total) in the middle of the "
+                     "signal: the audio engine is probably overloaded (ASIO-Guard / CPU / buffer size). "
+                     "The measurement is NOT reliable; run system_load and fix the load first.")
+    if d["silence_ratio"] > 0.5 and playing is not False:
+        warns.append(f"{int(d['silence_ratio'] * 100)} % of the capture is digital silence while the transport "
+                     "was supposed to be playing: either the transport stopped or the audio engine dropped out "
+                     "(check the Cubase Performance meter / run system_load).")
+
+
 def _finish_analysis(audio, sr, source: str, analyses: Optional[List[str]], target_lufs: float,
-                     bpm: Optional[float] = None, start_bar: Optional[float] = None, save_as: Optional[str] = None) -> Dict[str, Any]:
+                     bpm: Optional[float] = None, start_bar: Optional[float] = None, save_as: Optional[str] = None,
+                     bar_fn: Any = None, playing: Optional[bool] = None) -> Dict[str, Any]:
     from . import audio as A
     if audio.shape[0] < sr * 0.2 or float(abs(audio).max(initial=0)) < 1e-5:
         return {"source": source, "error": "silence captured: check that Cubase plays and that its output is routed "
                                            "to the listening device (see list_audio_inputs / README)."}
     rep = A.analyze(audio, sr, analyses or DEFAULT_ANALYSES, bpm_hint=bpm, target_lufs=target_lufs)
     rep["source"] = source
-    if bpm and start_bar is not None:
+    if start_bar is not None and (bar_fn or bpm):
         for c in rep.get("chords", []):
-            c["bar"] = _bars_from_seconds(c["start_s"], bpm, start_bar)
+            c["bar"] = round(bar_fn(c["start_s"]), 2) if bar_fn else _bars_from_seconds(c["start_s"], bpm, start_bar)
+    _audio_health(rep, audio, sr, playing)
     path = _export_dir() / (save_as or f"listen_{time.strftime('%Y%m%d_%H%M%S')}.wav")
     try:
         A.save_wav(str(path), audio, sr)
@@ -1533,10 +2478,14 @@ def listen(seconds: float = 8.0, device: Optional[str] = None, analyses: Optiona
     analyses ⊆ loudness, dynamics, stereo, spectrum, tempo, key, chords, melody."""
     from . import capture
     audio, sr, name = capture.record(min(seconds, 120.0), device)
-    bpm = None
+    bpm, playing = None, None
     if _bridge and _bridge.connected:
         bpm = _bridge.transport.get("tempo")
-    return _finish_analysis(audio, sr, f"input '{name}'", analyses, target_lufs, bpm)
+        try:
+            playing = bool(_bridge.is_playing(0.12)["playing"])
+        except CubaseError:
+            playing = None
+    return _finish_analysis(audio, sr, f"input '{name}'", analyses, target_lufs, bpm, playing=playing)
 
 
 @tool
@@ -1549,8 +2498,9 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     and mixing suggestions. solo_track listens to a single track (solo is restored afterwards)."""
     from . import capture
     b = bridge()
-    bpm = float(b.transport.get("tempo") or 120.0)
-    seconds = bars * beats_per_bar * 60.0 / bpm
+    timing = _Timing(b, start_bar, start_bar + bars, beats_per_bar)
+    bpm = timing.bpm
+    seconds = timing.seconds
     if seconds > 300:
         raise ValueError("section too long (max 300 s)")
     solo_pre = None
@@ -1581,10 +2531,225 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     lead = max(0.0, t_play - t_rec - 0.05)
     audio = audio[int(lead * sr):]
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
-                           analyses, target_lufs, bpm, start_bar)
-    rep["project_tempo"] = bpm
+                           analyses, target_lufs, bpm, start_bar, bar_fn=timing.bar_at, playing=True)
+    rep.update(timing.info())
     if solo_track is not None:
         rep["soloed_track"] = (b.objects.get(solo_pre) or {}).get("title")
+    return rep
+
+
+def _flag_of(c: Dict[str, Any], tag: int) -> Optional[bool]:
+    for prm in c.get("params", []):
+        if prm.get("tag") == tag and prm.get("value") is not None:
+            return float(prm["value"]) > 0.5
+    return None
+
+
+def _display_of(c: Dict[str, Any], tag: int) -> Optional[str]:
+    for prm in c.get("params", []):
+        if prm.get("tag") == tag and prm.get("display") is not None:
+            return f"{prm['display']} {prm.get('units') or ''}".strip()
+    return None
+
+
+@tool
+def project_state_check(names: Optional[List[str]] = None, types: Optional[List[str]] = None,
+                        full: bool = False) -> Dict[str, Any]:
+    """State of EVERY channel of the project in a few requests (not only the 32 of the current bank): mute, solo,
+    'solo defeat' (anular solo), read-automation and output routing, and what follows from them: channels that
+    are soloed, muted, silenced because their parent bus is muted, or heard only because a parent is soloed (a
+    group's solo lights up its children in cascade). Run it before measuring or listening, so a muted kick or a
+    forgotten solo is found before it spoils a measurement. names / types filter channels (substrings);
+    full=True returns one row per channel. Language independent (works on tags, not on titles)."""
+    b = bridge()
+    rows: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    off, requests = 0, 0
+    while True:
+        r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[1027, 1028, 4014, 4102],
+                      types=types, timeout=25)
+        requests += 1
+        for c in r.get("channels", []):
+            key = c.get("uid") or str(c.get("id"))
+            rows[key] = {"id": c.get("id"), "name": c.get("title"), "type": c.get("type"),
+                         "mute": _flag_of(c, 1027), "solo": _flag_of(c, 1028), "read": _flag_of(c, 4014),
+                         "output": _display_of(c, 4102)}
+            order.append(key)
+        if not r.get("more") or not r.get("channels"):
+            break
+        off = r["next_offset"]
+    defeat: Dict[str, bool] = {}
+    try:  # 'solo defeat' has no fixed tag we know: find it by title in either language
+        off = 0
+        while True:
+            r = b.request("da_channels", root="mixconsole", offset=off, limit=60,
+                          filters=_title_filters("solo defeat"), types=types, params_limit=2, timeout=25)
+            requests += 1
+            for c in r.get("channels", []):
+                for prm in c.get("params", []):
+                    if prm.get("value") is not None and "defeat" in str(prm.get("title", "")).lower() + "anular":
+                        defeat[c.get("uid") or str(c.get("id"))] = float(prm["value"]) > 0.5
+            if not r.get("more") or not r.get("channels"):
+                break
+            off = r["next_offset"]
+    except CubaseError:
+        pass
+    by_name = {v["name"]: k for k, v in rows.items() if v["name"]}
+
+    def parent(v: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        out = str(v.get("output") or "")
+        hit = by_name.get(out)
+        if hit is None:  # the display may add text around the bus name
+            hit = next((k for n, k in by_name.items() if n and n.lower() == out.lower()), None)
+        return rows.get(hit) if hit else None
+
+    def ancestors(v: Dict[str, Any]) -> List[Dict[str, Any]]:
+        chain, seen, cur = [], set(), v
+        while True:
+            par = parent(cur)
+            if not par or id(par) in seen or len(chain) > 12:
+                return chain
+            seen.add(id(par))
+            chain.append(par)
+            cur = par
+
+    want = [n.lower() for n in (names or [])]
+    sel = [k for k in order if not want or any(w in str(rows[k]["name"]).lower() for w in want)]
+    for k in sel:
+        v = rows[k]
+        v["solo_defeat"] = defeat.get(k)
+        anc = ancestors(v)
+        v["parent"] = anc[0]["name"] if anc else None
+        v["parent_muted"] = next((a["name"] for a in anc if a["mute"]), None)
+        v["parent_solo"] = next((a["name"] for a in anc if a["solo"]), None)
+        v["audible_path"] = not v["mute"] and v["parent_muted"] is None
+    soloed = [rows[k]["name"] for k in sel if rows[k]["solo"]]
+    muted = [rows[k]["name"] for k in sel if rows[k]["mute"]]
+    silenced = [{"channel": rows[k]["name"], "because_muted": rows[k]["parent_muted"]} for k in sel
+                if not rows[k]["mute"] and rows[k]["parent_muted"]]
+    via_parent = [{"channel": rows[k]["name"], "parent_in_solo": rows[k]["parent_solo"]} for k in sel
+                  if rows[k]["parent_solo"] and not rows[k]["solo"]]
+    direct = [rows[k]["name"] for k in sel if str(rows[k]["output"] or "").lower().replace(" ", "") in
+              ("stereoout", "stereo out", "salidaestéreo", "stereoout1") and "Output" not in str(rows[k]["type"])]
+    issues: List[str] = []
+    if soloed:
+        issues.append(f"{len(soloed)} channel(s) in SOLO: everything else is silent: {soloed[:20]}")
+    if via_parent:
+        issues.append(f"{len(via_parent)} channel(s) are heard only because a parent bus is in solo (cascade)")
+    if silenced:
+        issues.append(f"{len(silenced)} channel(s) are not muted themselves but their parent bus is: {silenced[:10]}")
+    if muted:
+        issues.append(f"{len(muted)} muted channel(s): {muted[:40]}")
+    out: Dict[str, Any] = {"channels": len(sel), "requests": requests, "soloed": soloed, "muted": muted,
+                           "silenced_by_parent": silenced, "heard_via_parent_solo": via_parent,
+                           "routed_directly_to_main_output": direct[:40], "issues": issues or ["Nothing muted or soloed."],
+                           "solo_defeat_readable": bool(defeat)}
+    if full:
+        out["rows"] = [rows[k] for k in sel]
+    return out
+
+
+@tool
+def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] = None, seconds: float = 8.0,
+                 start_bar: Optional[float] = None, interval: float = 0.15, tag: int = 4012,
+                 beats_per_bar: int = 4, threshold: float = 0.01) -> Dict[str, Any]:
+    """Meters of ANY channel (buses and FX too, not only the 32 mirrored tracks) over a time window, with HELD
+    peak, average and RMS per channel. Single meter readings fall to -inf between hits and tell nothing; this
+    samples the channel peak (tag 4012; use 4009 for the 'Medidor todo' meter) every `interval` s while the
+    transport plays (it is started and stopped, from start_bar when given) and answers per channel: peak_hold,
+    avg, rms, active_ratio (share of samples above threshold) and has_signal. names/types filter channels
+    (substrings, e.g. names=['VEU'], types=['GroupChannel']). Values are Cubase's normalized 0..1 meter scale."""
+    b = bridge()
+    seconds = min(float(seconds), 120.0)
+    started = False
+    if start_bar is not None:
+        _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+    if not b.is_playing(0.1)["playing"]:
+        b.set("transport.play", 1.0)
+        started = True
+        time.sleep(0.25)
+    series: Dict[str, List[float]] = {}
+    meta: Dict[str, Dict[str, Any]] = {}
+    end = time.time() + seconds
+    reads = 0
+    try:
+        while time.time() < end:
+            off = 0
+            while True:
+                r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[int(tag)], types=types,
+                              names=names, timeout=10)
+                reads += 1
+                for c in r.get("channels", []):
+                    for prm in c.get("params", []):
+                        v = prm.get("value")
+                        if v is None:
+                            continue
+                        key = c.get("uid") or str(c.get("id"))
+                        series.setdefault(key, []).append(float(v))
+                        meta[key] = {"name": c.get("title"), "type": c.get("type")}
+                if not r.get("more") or not r.get("channels"):
+                    break
+                off = r["next_offset"]
+            time.sleep(max(0.0, interval))
+    finally:
+        if started:
+            _transport_stop(b)
+    rows = []
+    for key, vals in series.items():
+        n = len(vals)
+        rows.append({"name": meta[key]["name"], "type": meta[key]["type"], "samples": n,
+                     "peak_hold": round(max(vals), 4), "avg": round(sum(vals) / n, 4),
+                     "rms": round(math.sqrt(sum(v * v for v in vals) / n), 4),
+                     "active_ratio": round(sum(1 for v in vals if v > threshold) / n, 3),
+                     "has_signal": max(vals) > threshold})
+    rows.sort(key=lambda r: -r["peak_hold"])
+    return {"seconds": seconds, "reads": reads, "tag": tag, "channels": rows,
+            "silent": [r["name"] for r in rows if not r["has_signal"]]}
+
+
+@tool
+def listen_to_channel(channel: Union[int, str], seconds: float = 10.0, start_bar: Optional[float] = None,
+                      device: Optional[str] = None, analyses: Optional[List[str]] = None,
+                      target_lufs: float = -14.0, beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Listen to ONE channel or bus (name like 'G- VEU PRINCIPAL', or id): puts it in solo, plays, records the
+    output and analyses it, then restores solo and stops. The capture is of the main output (solo is how Cubase
+    isolates a channel), so everything else is muted while it runs. Refuses to run when other channels are
+    already soloed, because that would mix them in and the solo state could not be restored faithfully."""
+    from . import capture
+    b = bridge()
+    root, oid, info = R.resolve_object(b, channel, "mixconsole")
+    ch_name = (info or {}).get("channel") or str(channel)
+    solos = b.request("da_channels", root="mixconsole", tags=[1028], limit=400, timeout=20)
+    on = [c for c in solos.get("channels", []) for prm in c.get("params", [])
+          if prm.get("tag") == 1028 and float(prm.get("value") or 0) > 0.5]
+    mine = [c for c in on if c.get("id") == oid]
+    others = [c.get("title") for c in on if c.get("id") != oid]
+    if others:
+        raise ValueError(f"other channels are already in solo ({', '.join(map(str, others[:6]))}): clear them first "
+                         "so the capture is of this channel alone")
+    if start_bar is not None:
+        _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
+    b.request("da_set", root="mixconsole", object_id=oid, tag=1028, value=1.0)
+    rec = capture.Recorder(device).start()
+    t_rec = time.time()
+    t_play = t_rec
+    try:
+        b.set("transport.play", 1.0)
+        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        t_play = time.time()
+        time.sleep(min(float(seconds), 120.0) + 0.25)
+    finally:
+        _transport_stop(b)
+        audio, sr = rec.stop()
+        if not mine:  # restore: it was not soloed before
+            b.request("da_set", root="mixconsole", object_id=oid, tag=1028, value=0.0)
+    audio = audio[int(max(0.0, t_play - t_rec - 0.05) * sr):]
+    bpm = b.transport.get("tempo")
+    rep = _finish_analysis(audio, sr, f"channel '{ch_name}' via '{rec.device_name}'", analyses, target_lufs, bpm,
+                           start_bar, playing=True)
+    rep["soloed_channel"] = ch_name
     return rep
 
 
@@ -1641,6 +2806,258 @@ def listen_to_meters(seconds: float = 8.0, start_bar: Optional[float] = None, in
         notes += [f"'{r['track']}' clipped." for r in rows if r["clipped"]]
         notes += [f"'{r['track']}' was silent." for r in tracks if r["silent"]]
     return {"samples_per_track": len(next(iter(samples.values()), [])), "levels": rows, "notes": notes}
+
+
+def _bar_from_position(text: Any, beats_per_bar: int = 4, fmt: Any = None) -> Optional[float]:
+    """Bar number (fractional) from a musical position string such as '137.1.1.0' (None for a timecode string,
+    which Cubase may also write with dots, when fmt says so)."""
+    if TM.is_time_format(fmt):
+        return None
+    m = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if not m:
+        return None
+    return int(m.group(1)) + (int(m.group(2)) - 1) / float(beats_per_bar)
+
+
+def _song_end_bar(b: CubaseBridge, end_bar: Optional[float], beats_per_bar: int) -> float:
+    if end_bar is not None:
+        return float(end_bar)
+    right = _bar_from_position(b.transport.get("right"), beats_per_bar, b.transport.get("cursor_format"))
+    if right is not None:
+        return right
+    right_s = TM.parse_seconds(b.transport.get("right"), b.transport.get("cursor_format"))
+    if right_s and right_s > 1:  # time/timecode display: convert the right locator through the tempo map
+        return _tempo_map(b, beats_per_bar).seconds_to_bar(right_s, beats_per_bar)
+    raise ValueError("give end_bar (the right locator could not be read)")
+
+
+class _Timing:
+    """Seconds <-> bars of a section, following tempo changes (falls back to the tempo at the cursor)."""
+
+    def __init__(self, b: CubaseBridge, start_bar: float, end_bar: float, beats_per_bar: int):
+        self.start, self.end, self.bpb = start_bar, end_bar, beats_per_bar
+        self.bpm = float(b.transport.get("tempo") or 120.0)
+        self.map: Optional[TM.TempoMap] = None
+        self.note: Optional[str] = None
+        try:
+            self.map = _tempo_map(b, beats_per_bar, until_bar=end_bar)
+        except (ValueError, CubaseError) as e:
+            self.note = f"tempo map unavailable ({e}); using the tempo at the cursor ({self.bpm:g} BPM) for the whole section"
+        if self.map is not None and self.map.constant:
+            self.bpm = self.map.points[0][1]
+
+    @property
+    def seconds(self) -> float:
+        if self.map is not None:
+            return self.map.seconds_between_bars(self.start, self.end, self.bpb)
+        return (self.end - self.start) * self.bpb * 60.0 / self.bpm
+
+    def bar_at(self, elapsed_s: float) -> float:
+        if self.map is not None:
+            return self.map.bar_after(self.start, elapsed_s, self.bpb)
+        return self.start + elapsed_s / (self.bpb * 60.0 / self.bpm)
+
+    def info(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"project_tempo": round(self.bpm, 3)}
+        if self.map is not None and not self.map.constant:
+            out["tempo_changes"] = self.map.summary()["changes"]
+            out["tempo_range"] = [self.map.summary()["bpm_min"], self.map.summary()["bpm_max"]]
+        if self.note:
+            out["tempo_warning"] = self.note
+        return out
+
+
+def _transport_stop(b: CubaseBridge) -> None:
+    b.set("transport.stop", 1.0)
+    time.sleep(0.05)
+    b.set("transport.stop", 0.0)
+
+
+@tool
+def measure_song_loudness(start_bar: float = 1.0, end_bar: Optional[float] = None, device: Optional[str] = None,
+                          beats_per_bar: int = 4, target_lufs: float = -14.0, timeline_every_s: float = 15.0,
+                          max_seconds: float = 600.0, tail_seconds: float = 1.5,
+                          save_as: Optional[str] = None) -> Dict[str, Any]:
+    """Loudness of the WHOLE song in one call: plays from start_bar to end_bar (default: the right locator) while
+    recording Cubase's output in ONE continuous capture (no windows to stitch, no gaps), then returns integrated
+    LUFS (BS.1770 gated), short-term max, momentary max, loudness range, true peak (whole file), dynamics, stereo
+    image, a short-term LUFS timeline with bar numbers, and the gain needed to hit target_lufs with the resulting
+    true peak (Spotify check: -14 LUFS, true peak below -1 dBTP, below -2 if the song is louder than -14).
+    Playback is checked while recording: if the transport stops early, the measurement says so.
+    Needs the loopback input (see list_audio_inputs). Tempo changes are followed (see get_tempo_map)."""
+    from . import audio as A
+    from . import capture
+    b = bridge()
+    end = _song_end_bar(b, end_bar, beats_per_bar)
+    if end <= start_bar:
+        raise ValueError(f"end_bar ({end}) must be after start_bar ({start_bar})")
+    timing = _Timing(b, start_bar, end, beats_per_bar)
+    bpm = timing.bpm
+    seconds = timing.seconds
+    if seconds > max_seconds:
+        raise ValueError(f"section is {seconds:.0f} s, longer than max_seconds={max_seconds:.0f}: "
+                         f"raise max_seconds (long captures need memory) or measure it in parts")
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
+    _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+    time.sleep(0.15)
+    rec = capture.Recorder(device).start()
+    t_rec = time.time()
+    t_play = t_rec
+    stopped_early_at = None
+    try:
+        b.set("transport.play", 1.0)
+        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        t_play = time.time()
+        end_t = t_play + seconds + tail_seconds
+        next_check = t_play + 8.0
+        strikes = 0
+        while True:
+            left = end_t - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(1.0, left))
+            if time.time() >= next_check and end_t - time.time() > 2:
+                next_check = time.time() + 8.0
+                try:
+                    strikes = 0 if b.is_playing(0.12)["playing"] else strikes + 1
+                except CubaseError:
+                    strikes += 1
+                if strikes >= 2:  # stopped at the end of the project, or by the user
+                    stopped_early_at = round(time.time() - t_play, 1)
+                    break
+    finally:
+        _transport_stop(b)
+        audio, sr = rec.stop()
+    lead = max(0.0, t_play - t_rec - 0.05)
+    audio = audio[int(lead * sr):]
+    if audio.shape[0] < sr * 0.5 or float(abs(audio).max(initial=0)) < 1e-5:
+        return {"error": "silence captured: check that Cubase plays and that its output is routed to the "
+                         "listening device (see list_audio_inputs / README)."}
+    loud = A.loudness(audio, sr)
+    dyn = A.dynamics(audio, sr)
+    out: Dict[str, Any] = {
+        "source": f"Cubase bars {start_bar}-{end} via '{rec.device_name}'", "duration_s": round(audio.shape[0] / sr, 2),
+        "loudness": loud, "dynamics": dyn, "stereo": A.stereo(audio), **timing.info(),
+    }
+    _audio_health(out, audio, sr, True)
+    tl = A.loudness_timeline(audio, sr, 3.0, max(1.0, timeline_every_s))
+    out["timeline"] = [{"bar": round(timing.bar_at(p["t"]), 1), "t": p["t"], "short_term_lufs": p["lufs"]} for p in tl]
+    integ, tp = loud["integrated_lufs"], loud["true_peak_dbtp"]
+    gain = round(target_lufs - integ, 2)
+    ceiling = -1.0 if target_lufs <= -14.0 else -2.0
+    out["to_target"] = {"target_lufs": target_lufs, "gain_needed_db": gain,
+                        "true_peak_after_gain_dbtp": round(tp + gain, 2),
+                        "within_true_peak_ceiling": tp + gain <= ceiling, "ceiling_dbtp": ceiling}
+    if stopped_early_at is not None:
+        out["warning"] = (f"the transport stopped about {stopped_early_at} s into playback (end of project or "
+                          f"stopped by hand): the measurement covers only what was played")
+    path = _export_dir() / (save_as or f"song_{time.strftime('%Y%m%d_%H%M%S')}.wav")
+    try:
+        A.save_wav(str(path), audio, sr)
+        out["saved_wav"] = str(path)
+    except Exception as e:
+        out["saved_wav"] = f"not saved: {e}"
+    return out
+
+
+def _bar_ranges(bars: List[float]) -> str:
+    """[1,2,3,7,8] -> '1-3, 7-8'."""
+    if not bars:
+        return ""
+    vals = sorted(bars)
+    step = min([b - a for a, b in zip(vals, vals[1:])] or [1.0])
+    runs, a, prev = [], vals[0], vals[0]
+    for v in vals[1:]:
+        if v - prev > step * 1.5:
+            runs.append((a, prev))
+            a = v
+        prev = v
+    runs.append((a, prev))
+    fmt = (lambda x: str(int(x)) if float(x).is_integer() else str(round(x, 2)))
+    return ", ".join(fmt(x) if x == y else f"{fmt(x)}-{fmt(y)}" for x, y in runs)
+
+
+@tool
+def activity_map(tracks: Optional[List[TrackRef]] = None, start_bar: float = 1.0, end_bar: Optional[float] = None,
+                 resolution_bars: float = 1.0, threshold: float = 0.02, beats_per_bar: int = 4,
+                 dry_run: bool = False, max_passes: int = 12) -> Dict[str, Any]:
+    """In which BARS does each track make sound? Plays the song and samples the track meters (no audio routing
+    needed), then answers per track with the active bar ranges ('1-8, 17-24'), first/last active bar and peak,
+    plus the tracks that stay silent. Use it instead of asking the user "in which bars does X play?".
+    Cubase mirrors the mixer in pages of 32 tracks and each page needs one pass of playback, so pass `tracks`
+    (names or indexes) to limit the passes; dry_run=True only estimates the time. threshold = meter level
+    (0..1 Cubase scale) above which a bar counts as active. The bank is put back where it was."""
+    b = bridge()
+    end = _song_end_bar(b, end_bar, beats_per_bar)
+    if end <= start_bar:
+        raise ValueError(f"end_bar ({end}) must be after start_bar ({start_bar})")
+    res_bars = max(0.25, float(resolution_bars))
+    timing = _Timing(b, start_bar, end, beats_per_bar)
+    seconds = timing.seconds
+    nbins = max(1, int(math.ceil((end - start_bar) / res_bars - 1e-9)))
+    size = b.bank_size
+    start_page = b.bank_offset // size
+    wanted: Optional[set] = None
+    if tracks:
+        wanted = {_resolve_track(b, t) for t in tracks}
+        pages = sorted({i // size for i in wanted})
+    else:
+        pages, pg = [], 0
+        while pg < max_passes:
+            if b.move_bank(pg) < pg or not b.bank_channels():
+                break
+            pages.append(pg)
+            pg += 1
+    if len(pages) > max_passes:
+        raise ValueError(f"{len(pages)} passes needed (max_passes={max_passes}): pass fewer tracks")
+    est = len(pages) * (seconds + 3.0)
+    if dry_run:
+        b.move_bank(start_page)
+        return {"passes": len(pages), "pages": pages, "song_seconds": round(seconds, 1),
+                "estimated_seconds": round(est), "bars": [start_bar, end]}
+    if _flag(b, "transport.play"):
+        transport.__wrapped__("stop")
+    found: List[Dict[str, Any]] = []
+    try:
+        for pg in pages:
+            if b.move_bank(pg) < pg:
+                continue
+            chans = [c for c in b.bank_channels() if wanted is None or c["index"] in wanted]
+            if not chans:
+                continue
+            peaks = {c["index"]: [0.0] * nbins for c in chans}
+            _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
+            time.sleep(0.15)
+            b.set("transport.play", 1.0)
+            b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+            t0 = time.perf_counter()
+            try:
+                while True:
+                    t = time.perf_counter() - t0
+                    if t >= seconds:
+                        break
+                    meters = _read_meters(b)
+                    k = min(nbins - 1, max(0, int((timing.bar_at(t) - start_bar) / res_bars)))
+                    for c in chans:
+                        v = meters.get(f"ch{c['bank_slot']}.meter")
+                        if v is not None and float(v) > peaks[c["index"]][k]:
+                            peaks[c["index"]][k] = float(v)
+                    time.sleep(0.04)
+            finally:
+                _transport_stop(b)
+            for c in chans:
+                arr = peaks[c["index"]]
+                active = [round(start_bar + i * res_bars, 2) for i, v in enumerate(arr) if v > threshold]
+                found.append({"track": c["name"], "index": c["index"], "active": _bar_ranges(active) or None,
+                              "active_bars": len(active) * res_bars, "first_bar": active[0] if active else None,
+                              "last_bar": active[-1] if active else None, "peak": round(max(arr), 3)})
+    finally:
+        b.move_bank(start_page)
+    found.sort(key=lambda r: r["index"])
+    return {"bars": [start_bar, end], "resolution_bars": res_bars, "threshold": threshold, "passes": len(pages),
+            **timing.info(),
+            "tracks": [r for r in found if r["active"]], "silent": [r["track"] for r in found if not r["active"]]}
 
 
 @tool
@@ -2060,12 +3477,22 @@ def _plugin_slots(b: CubaseBridge, track: Optional[TrackRef]) -> List[Dict[str, 
 @tool
 def list_plugin_slots(track: Optional[TrackRef] = None) -> Dict[str, Any]:
     """Plug-in slots of a track (Cubase 15+): instrument slot and insert slots with their object ids and the
-    plug-in currently loaded (title)."""
+    NAME of the plug-in loaded in each (plugin; use get_chain for bypass state and parameters too)."""
     b = bridge()
     slots = _plugin_slots(b, track)
-    return {"track": b.channel_title("sel"),
-            "slots": [{"object_id": s["id"], "kind": s["kind"], "title": s.get("title") or None,
-                       "type": s.get("type")} for s in slots]}
+    names: Dict[int, str] = {}
+    try:  # plug-in names from the insert chain (the slot objects themselves only carry ids)
+        ch = b.request("da_chain", root="selected", include_params=False, timeout=15)
+        for sl in ch.get("slots", []):
+            if sl.get("name"):
+                for k in ("id", "slot_id", "plugin_id"):
+                    if sl.get(k) is not None:
+                        names[sl[k]] = sl["name"]
+    except CubaseError:
+        pass
+    rows = [{"object_id": s["id"], "kind": s["kind"], "plugin": names.get(s["id"]) or s.get("title") or None,
+             "title": s.get("title") or None, "type": s.get("type")} for s in slots]
+    return {"track": b.channel_title("sel"), "slots": rows, "plugins": [r["plugin"] for r in rows if r["plugin"]]}
 
 
 @tool
@@ -2239,7 +3666,9 @@ def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]
         prm = b.request("da_params", root="selected", object_id=found[0]["id"], filter=param.strip(), limit=3)["params"]
         if not prm:
             raise CubaseError(f"parameter '{param}' not found in '{found[0].get('title')}'")
-        return {"kind": "da", "object_id": found[0]["id"], "tag": prm[0]["tag"], "unit": "normalized",
+        scale = SC.find_scale(found[0].get("title"), prm[0].get("title"), prm[0]["tag"])
+        return {"kind": "da", "object_id": found[0]["id"], "tag": prm[0]["tag"],
+                "unit": "scale" if scale else "normalized", "scale": scale,
                 "label": f"{found[0].get('title')} / {prm[0].get('title')}"}
     if b.has(target):
         return {"kind": "slot", "key": target, "unit": "normalized"}
@@ -2247,27 +3676,40 @@ def _automation_target(b: CubaseBridge, idx: int, target: str) -> Dict[str, Any]
 
 
 @tool
-def write_automation(track: TrackRef, target: str = "volume", start_bar: float = 1.0, bars: float = 4.0,
+def write_automation(track: TrackRef, target: str = "volume", start_bar: Optional[float] = None,
+                     bars: Optional[float] = None,
                      shape: Optional[str] = "ramp", points: Optional[List[Dict[str, Any]]] = None,
                      start: Optional[float] = None, end: Optional[float] = None, center: Optional[float] = None,
                      depth: Optional[float] = None, rate_beats: float = 1.0, waveform: str = "sine",
-                     curve: str = "linear", steps: Optional[List[float]] = None, attack: float = 0.6,
+                     curve: Optional[str] = None, steps: Optional[List[float]] = None, attack: float = 0.6,
                      resolution_hz: float = 40.0, preroll_beats: float = 4.0, dry_run: bool = False,
                      restore_touch_mode: bool = True, beats_per_bar: int = 4) -> Dict[str, Any]:
     """Write automation by performing it in real time (Auto-Latch), like moving a fader while Cubase plays.
 
     target: volume (dB) | pan (-1..1) | mute (0/1) | sendN (dB, N = 0-based send slot like set_send) |
             qcN (0..1, N = 0-7) | instrument:N (0..1, N = 0-15) |
-            plugin:<plug-in>/<parameter> (0..1, e.g. "plugin:Compressor/Threshold") | raw control key.
-    Either points=[{"bar": 9, "value": -20}, {"bar": 13, "value": 0}] (or "beat" relative to start) or a shape:
+            plugin:<plug-in>/<parameter> (e.g. "plugin:Compressor/Threshold"; values are in real units - dB, Hz -
+            for plug-ins in the scale table such as Pro-Q 3 gain/frequency, Blue Cat's Gain, Pro-C 2 threshold,
+            otherwise 0..1) | raw control key.
+    Either points=[{"bar": 9, "value": -20}, {"bar": 13, "value": 0}] ("bar" = absolute project bar; "beat" is
+    relative to start_bar; start_bar and bars are taken from the points when omitted; points outside the window
+    are reported, never dropped silently) or a shape (start_bar defaults to 1, bars to 4):
       ramp (start->end, curve linear|exp|log|s), fade_in, fade_out, lfo (center, depth, rate_beats, waveform
       sine|triangle|square|saw), duck (sidechain pump: depth, rate_beats, attack=recovery fraction),
       swell (per rate_beats), steps (trance gate: steps=[...] per rate_beats), hold.
+    curve: linear | exp | log | s. Omit it for the natural default of the shape; an explicit "linear" is a
+    straight line in the unit of the target (dB for volume).
     dry_run=True only returns a preview. The track is left in Read mode so you hear the result."""
     from . import automation as AU
+    warnings: List[str] = []
     if points:
-        crv = AU.points_curve(points, beats_per_bar, start_bar, curve)
+        win = AU.window_from_points(points, start_bar, bars, beats_per_bar)
+        start_bar, bars = win["start_bar"], win["bars"]
+        warnings += win["warnings"]
+        crv = AU.points_curve(points, beats_per_bar, start_bar, curve or "linear")
     else:
+        start_bar = 1.0 if start_bar is None else start_bar
+        bars = 4.0 if bars is None else bars
         unit_hint = "db" if target.lower() in ("volume",) or target.lower().startswith("send") else (
             "pan" if target.lower() == "pan" else "normalized")
         crv = AU.shape_curve(shape or "ramp", bars * beats_per_bar, start, end, center, depth, rate_beats,
@@ -2275,7 +3717,8 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
     length = bars * beats_per_bar
     preview = AU.sample(crv, length, max(0.25, length / 32))
     if dry_run:
-        return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview}
+        return {"target": target, "start_bar": start_bar, "bars": bars, "preview": preview,
+                **({"warnings": warnings} if warnings else {})}
     b = bridge()
     idx = _resolve_track(b, track)
     tgt = _automation_target(b, idx, target)
@@ -2286,6 +3729,9 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         to_norm = lambda v: (max(-1.0, min(1.0, v)) + 1) / 2  # noqa: E731
     elif tgt["unit"] == "toggle":
         to_norm = lambda v: 1.0 if v >= 0.5 else 0.0  # noqa: E731
+    elif tgt["unit"] == "scale":
+        sc = tgt["scale"]
+        to_norm = lambda v: max(0.0, min(1.0, sc.to_norm(v)))  # noqa: E731
     else:
         to_norm = lambda v: max(0.0, min(1.0, v))  # noqa: E731
     pre = b.track_prefix(idx)
@@ -2344,10 +3790,15 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: float =
         b.set(f"{pre}.aread", 1.0)
         if restore_touch_mode:
             b.command("Automation", "Automation Mode - Touch")
-    return {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
-            "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
-            "preview": preview[:: max(1, len(preview) // 12)],
-            "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
+    out = {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,
+           "values_sent": sent, "max_late_ms": round(max_late * 1000, 1), "tempo": bpm,
+           "preview": preview[:: max(1, len(preview) // 12)],
+           "note": "Track left in Read mode. Undo with project_action('undo') or clear_automation."}
+    if tgt.get("scale"):
+        out["unit"] = tgt["scale"].unit
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 @tool

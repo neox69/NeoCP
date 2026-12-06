@@ -54,13 +54,49 @@ def points_curve(points: Sequence[Dict[str, Any]], beats_per_bar: int = 4, start
     return f
 
 
+def window_from_points(points: Sequence[Dict[str, Any]], start_bar: Optional[float], bars: Optional[float],
+                       beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Work out the automation window for breakpoints.
+
+    "bar" points are absolute project bars. When start_bar / bars are not given they are taken from the points
+    (first and last), so a curve at bars 60-80 no longer lands outside a default 4-bar window and comes out flat.
+    "beat" points are relative to start_bar. Returns start_bar, bars, the points that fall outside the window
+    (they are not written) and warnings."""
+    bar_pts = [float(p["bar"]) for p in points if "bar" in p]
+    beat_pts = [float(p["beat"]) for p in points if "beat" in p]
+    if any(("bar" not in p and "beat" not in p) for p in points):
+        raise ValueError("each point needs 'beat' or 'bar'")
+    inferred = []
+    if start_bar is None:
+        start_bar = min(bar_pts) if bar_pts else 1.0
+        inferred.append("start_bar")
+    if bars is None:
+        last_bar = max([b - start_bar for b in bar_pts] + [b / beats_per_bar for b in beat_pts] + [0.0])
+        bars = max(0.25, last_bar)
+        inferred.append("bars")
+    dropped = []
+    for p in points:
+        pos = ((float(p["bar"]) - start_bar) if "bar" in p else float(p["beat"]) / beats_per_bar)
+        if pos < -1e-9 or pos > bars + 1e-9:
+            dropped.append(p)
+    warnings = []
+    if inferred:
+        warnings.append(f"{' and '.join(inferred)} taken from the points: start_bar={start_bar:g}, bars={bars:g}")
+    if dropped:
+        warnings.append(f"{len(dropped)} point(s) fall outside bars {start_bar:g}-{start_bar + bars:g} and are NOT "
+                        f"written: {dropped[:5]}")
+    return {"start_bar": float(start_bar), "bars": float(bars), "dropped": dropped, "warnings": warnings}
+
+
 def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, end: Optional[float] = None,
                 center: Optional[float] = None, depth: Optional[float] = None, rate_beats: float = 1.0,
-                waveform: str = "sine", curve: str = "linear", steps: Optional[Sequence[float]] = None,
+                waveform: str = "sine", curve: Optional[str] = None, steps: Optional[Sequence[float]] = None,
                 attack: float = 0.1, unit: str = "normalized") -> Curve:
     """Generate common automation gestures.
 
     * ramp:      start -> end over the whole length (curve: linear | exp | log | s)
+    curve=None picks the natural default for the shape (dB fades: fade_out exp, fade_in log); an explicit
+    curve="linear" is always honoured (a straight line in the target's unit).
     * fade_in:   silence -> end (default 0 dB)          * fade_out: start (default 0 dB) -> silence
     * lfo:       center +/- depth, period rate_beats, waveform sine | triangle | square | saw
     * duck:      sidechain-style pump: drops by depth on every rate_beats and recovers over attack
@@ -76,15 +112,18 @@ def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, 
     if shape == "ramp":
         a = floor if start is None else start
         b = top if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve)
+        c = curve or "linear"
+        return lambda x: a + (b - a) * _ease(x / L, c)
     if shape == "fade_in":
         a = floor if start is None else start
         b = top if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("log" if is_db else "linear"))
+        c = curve or ("log" if is_db else "linear")
+        return lambda x: a + (b - a) * _ease(x / L, c)
     if shape == "fade_out":
         a = top if start is None else start
         b = floor if end is None else end
-        return lambda x: a + (b - a) * _ease(x / L, curve if curve != "linear" else ("exp" if is_db else "linear"))
+        c = curve or ("exp" if is_db else "linear")
+        return lambda x: a + (b - a) * _ease(x / L, c)
     if shape == "hold":
         v = top if start is None else start
         return lambda x: v
@@ -119,7 +158,8 @@ def shape_curve(shape: str, length_beats: float, start: Optional[float] = None, 
         a = floor if start is None else start
         b = top if end is None else end
         r = max(1e-3, rate_beats)
-        return lambda x: a + (b - a) * _ease(((x / r) % 1.0), curve if curve != "linear" else "exp")
+        c = curve or "exp"
+        return lambda x: a + (b - a) * _ease(((x / r) % 1.0), c)
     if shape == "steps":
         if not steps:
             raise ValueError("steps shape needs 'steps' values")

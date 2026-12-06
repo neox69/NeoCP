@@ -26,6 +26,34 @@ class CubaseError(RuntimeError):
     pass
 
 
+class CubaseTimeout(CubaseError):
+    """Cubase did not answer a request in time."""
+
+
+# Requests that only read state: safe to repeat automatically after a timeout.
+READ_OPS = frozenset({
+    "hello", "slots", "get", "dump", "meters", "objects", "transport", "ping", "runtime_ids",
+    "da_roots", "da_tree", "da_params", "da_get", "da_find", "da_plugins", "da_plugin_slots",
+    "da_search_plugins", "da_mixer", "da_changes", "da_channels", "da_chain", "da_nodes",
+})
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+# Flow control towards Cubase. Its MIDI Remote script handles one SysEx at a time on the host thread; a
+# burst of heavy requests (e.g. ~40 parameter reads in parallel) can stall the whole application.
+MAX_INFLIGHT = max(1, int(_env_num("NEOCP_MAX_INFLIGHT", 2)))
+MIN_GAP_S = max(0.0, _env_num("NEOCP_MIN_GAP_MS", 8)) / 1000.0
+READ_RETRIES = max(0, int(_env_num("NEOCP_READ_RETRIES", 1)))
+BREAKER_THRESHOLD = max(2, int(_env_num("NEOCP_BREAKER_TIMEOUTS", 4)))
+BREAKER_COOLDOWN_S = max(0.5, _env_num("NEOCP_BREAKER_COOLDOWN_S", 4.0))
+
+
 class _Pending:
     __slots__ = ("event", "response")
 
@@ -58,6 +86,18 @@ class CubaseBridge:
         self.script_restarted = False
         self.listeners: List[Callable[[dict], None]] = []
         self.op_lock = threading.RLock()  # serialises tool operations (bank moves + writes)
+        # request queue / health bookkeeping
+        self._inflight = threading.BoundedSemaphore(MAX_INFLIGHT)
+        self._gap_lock = threading.Lock()
+        self._last_send = 0.0
+        self.consecutive_timeouts = 0
+        self.total_timeouts = 0
+        self.retries_done = 0
+        self.requests_sent = 0
+        self.last_ok_time = 0.0
+        self._breaker_until = 0.0
+        self.epoch = 0  # bumped whenever the script restarts: cached host-object ids are stale after that
+        self.object_cache: Dict[str, Any] = {}  # DirectAccess channel indexes (see refs.py)
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -84,6 +124,7 @@ class CubaseBridge:
                 # script (re)loaded inside Cubase: slot table and bank position were reset -> resync
                 self.connected = False
                 self.script_restarted = True
+                self.epoch += 1
             if ev.get("ev") == "state":
                 for row in ev.get("slots") or []:
                     self.state[row[0]] = row[1:]
@@ -99,23 +140,123 @@ class CubaseBridge:
                 logger.exception("listener failed")
 
     def request(self, op: str, timeout: float = 5.0, **params: Any) -> Any:
+        """Send a request and wait for the answer.
+
+        Requests pass through a small queue (at most NEOCP_MAX_INFLIGHT at once, NEOCP_MIN_GAP_MS apart) so a
+        burst cannot swamp Cubase. Read-only requests are repeated automatically after a timeout (back-off
+        between tries). After several consecutive timeouts a circuit breaker pauses new requests for a few
+        seconds instead of piling more work onto a Cubase that is hung or closed."""
+        retries = READ_RETRIES if op in READ_OPS else 0
+        attempt = 0
+        while True:
+            try:
+                return self._request_once(op, timeout, params)
+            except CubaseTimeout:
+                if attempt >= retries or time.time() < self._breaker_until:
+                    raise
+                attempt += 1
+                self.retries_done += 1
+                time.sleep(min(2.0, 0.3 * 2 ** attempt))
+
+    def _request_once(self, op: str, timeout: float, params: Dict[str, Any], probe: bool = False) -> Any:
+        if not probe and time.time() < self._breaker_until:
+            left = self._breaker_until - time.time()
+            raise CubaseError(
+                f"bridge paused: {self.consecutive_timeouts} consecutive timeouts, Cubase looks busy, hung or "
+                f"closed. New requests resume in {left:.0f} s. Check that Cubase is running and responsive "
+                f"(bridge_health), and avoid parallel bulk reads.")
         mid = next(self._ids) & 0x3FFF or 1
         pend = _Pending()
-        with self._lock:
-            self._pending[mid] = pend
-        try:
-            payload = {"op": op, **{k: v for k, v in params.items() if v is not None}}
-            for msg in P.encode(P.TYPE_REQUEST, mid, payload):
-                self.link.send_sysex(msg)
-            if not pend.event.wait(timeout):
-                raise CubaseError(f"timeout waiting for Cubase ({op}). " + SETUP_HINT)
-        finally:
+        with self._inflight:
             with self._lock:
-                self._pending.pop(mid, None)
+                self._pending[mid] = pend
+            try:
+                with self._gap_lock:  # keep requests a few ms apart
+                    wait = MIN_GAP_S - (time.time() - self._last_send)
+                    if wait > 0:
+                        time.sleep(wait)
+                    self._last_send = time.time()
+                payload = {"op": op, **{k: v for k, v in params.items() if v is not None}}
+                self.requests_sent += 1
+                for msg in P.encode(P.TYPE_REQUEST, mid, payload):
+                    self.link.send_sysex(msg)
+                if not pend.event.wait(timeout):
+                    self.total_timeouts += 1
+                    self.consecutive_timeouts += 1
+                    if self.consecutive_timeouts >= BREAKER_THRESHOLD:
+                        self._breaker_until = time.time() + BREAKER_COOLDOWN_S
+                    raise CubaseTimeout(f"timeout waiting for Cubase ({op}). " + SETUP_HINT)
+            finally:
+                with self._lock:
+                    self._pending.pop(mid, None)
+        self.consecutive_timeouts = 0
+        self._breaker_until = 0.0
+        self.last_ok_time = time.time()
         resp = pend.response
         if not resp.get("ok"):
             raise CubaseError(resp.get("error", "unknown error"))
         return resp.get("result")
+
+    def health(self, probe: bool = True, timeout: float = 2.0) -> Dict[str, Any]:
+        """Is Cubase alive and answering? Sends a ping (outside the circuit breaker) and reports queue stats."""
+        now = time.time()
+        out: Dict[str, Any] = {
+            "connected": self.connected, "script_restarted": self.script_restarted,
+            "consecutive_timeouts": self.consecutive_timeouts, "total_timeouts": self.total_timeouts,
+            "automatic_retries": self.retries_done, "requests_sent": self.requests_sent,
+            "breaker_open": now < self._breaker_until,
+            "last_event_s_ago": round(now - self.last_event_time, 1) if self.last_event_time else None,
+            "last_reply_s_ago": round(now - self.last_ok_time, 1) if self.last_ok_time else None,
+            "queue": {"max_inflight": MAX_INFLIGHT, "min_gap_ms": round(MIN_GAP_S * 1000), "read_retries": READ_RETRIES},
+        }
+        if probe:
+            t0 = time.perf_counter()
+            try:
+                self._request_once("ping", timeout, {}, probe=True)
+                rtt = (time.perf_counter() - t0) * 1000
+                out["ping_ms"] = round(rtt, 1)
+                out["status"] = "slow" if rtt > 500 else "ok"
+            except CubaseError as e:
+                out["status"] = "not_responding"
+                out["error"] = str(e).split(". ")[0]
+        else:
+            out["status"] = "unknown"
+        if out["status"] == "not_responding":
+            out["advice"] = ("Cubase does not answer. Is it open with a project loaded, not showing a modal "
+                             "dialog, and not busy (loading, bouncing)? If it froze after many parallel reads, "
+                             "restart it, then call reconnect.")
+        elif out["status"] == "slow":
+            out["advice"] = "Cubase answers slowly: it is busy. Wait and avoid heavy bulk reads meanwhile."
+        elif self.script_restarted:
+            out["advice"] = "The script was reloaded in Cubase: call reconnect before using other tools."
+        return out
+
+    def fresh(self, keys: List[str]) -> None:
+        """Re-read the current value of some controls straight from the script (state pushed by events can lag)."""
+        keys = [k for k in keys if k in self.key_to_id]
+        if not keys:
+            return
+        res = self.request("get", keys=keys, timeout=3)
+        with self._cond:
+            for row in res.get("slots", []):
+                self.state[row[0]] = row[1:]
+            self._cond.notify_all()
+
+    def is_playing(self, sample_s: float = 0.15) -> Dict[str, Any]:
+        """Whether the transport is really running. The play flag can be stale, so also check that the cursor
+        moves between two fresh reads."""
+        self.fresh(["transport.play"])
+        flag = self.value("transport.play")
+        flag = None if flag is None else flag > 0.5
+        a = self.request("transport", timeout=3).get("cursor")
+        time.sleep(sample_s)
+        c = self.request("transport", timeout=3).get("cursor")
+        moving = a is not None and c is not None and a != c
+        out = {"playing": bool(moving), "flag": flag, "cursor_moving": moving, "flag_stale": flag is not None and flag != moving}
+        with self._cond:
+            if c is not None:
+                self.transport["cursor"] = c
+        return out
 
     def send_nowait(self, op: str, **params: Any) -> None:
         """Fire-and-forget request (no response unless it fails) – used for fast streams."""
@@ -334,8 +475,21 @@ class CubaseBridge:
                 break
             moved += 1
         self.bank_offset = moved * self.bank_size
-        time.sleep(0.15)
+        self.settle_bank()
         return moved
+
+    def settle_bank(self, timeout: float = 1.5) -> bool:
+        """Wait until the mirrored track names stop changing: right after a bank move Cubase still sends the
+        titles of the page, and reading too early returns the PREVIOUS page's names."""
+        end = time.time() + timeout
+        prev = None
+        while time.time() < end:
+            sig = tuple(self.channel_title(f"ch{i}") for i in range(self.bank_size))
+            if sig == prev:
+                return True
+            prev = sig
+            time.sleep(0.12)
+        return False
 
     def ensure_track_in_bank(self, index: int) -> int:
         """Make sure absolute track ``index`` is mirrored; return its bank slot."""

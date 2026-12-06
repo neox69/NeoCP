@@ -52,3 +52,46 @@ def test_instruments_and_effects(mock_bridge):
     time.sleep(0.1)
     ex = mock_bridge.link.query()["executed"]
     assert "load:4:RETRO2" in ex and "load:2:ABC123" in ex
+
+
+# ---------------------------------------------------------------- fixes found while mixing a real project
+def test_explicit_linear_curve_is_honoured_for_db_fades():
+    natural = AU.shape_curve("fade_out", 8, unit="db")                 # default: exponential in dB
+    straight = AU.shape_curve("fade_out", 8, unit="db", curve="linear")  # asked for a straight dB line
+    assert abs(natural(4) - (-15.0)) < 1e-9
+    assert abs(straight(4) - (-30.0)) < 1e-9 and straight(0) == 0 and straight(8) == -60
+
+
+def test_bar_points_without_start_bar_are_not_flat():
+    r = json.loads(S.write_automation("Bass", "volume", points=[{"bar": 60, "value": -20}, {"bar": 64, "value": 0}],
+                                      dry_run=True))
+    assert r["start_bar"] == 60 and r["bars"] == 4
+    values = [p["value"] for p in r["preview"]]
+    assert values[0] == -20 and values[-1] == 0 and len(set(values)) > 5   # a real ramp, not a flat line
+    assert any("taken from the points" in w for w in r["warnings"])
+
+
+def test_points_outside_the_window_are_reported():
+    r = json.loads(S.write_automation("Bass", "volume", points=[{"bar": 1, "value": -20}, {"bar": 9, "value": 0}],
+                                      start_bar=1, bars=4, dry_run=True))
+    assert any("NOT written" in w for w in r["warnings"])
+
+
+def test_window_from_points_beat_points():
+    w = AU.window_from_points([{"beat": 0, "value": 0}, {"beat": 8, "value": 1}], None, None, 4)
+    assert w["start_bar"] == 1.0 and w["bars"] == 2.0 and not w["dropped"]
+    try:
+        AU.window_from_points([{"value": 1}], None, None)
+        assert False
+    except ValueError:
+        pass
+
+
+def test_plugin_automation_uses_real_units(mock_bridge):
+    # Blue Cat's Gain is in the scale table: the hold value is -2 dB, not a normalized number
+    r = json.loads(S.write_automation("Keys", "plugin:Blue Cat Gain/Gain", bars=0.25, shape="hold", start=-2.0,
+                                      preroll_beats=0))
+    assert r.get("unit") == "db" and r["values_sent"] >= 1, r
+    time.sleep(0.2)
+    p = json.loads(S.get_object_parameters(7, root="selected", filter="gain"))["params"][-1]
+    assert p["display"].startswith("-2.0"), p

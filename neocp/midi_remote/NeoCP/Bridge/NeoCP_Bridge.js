@@ -20,7 +20,7 @@
 //   python scripts/build_midi_remote.py
 //-----------------------------------------------------------------------------
 
-var SCRIPT_VERSION = "1.3.4"
+var SCRIPT_VERSION = "1.4.0"
 var PROTOCOL_VERSION = 1
 
 // ---- configuration ----------------------------------------------------------
@@ -496,6 +496,33 @@ function getDA(name) {
     return da
 }
 
+// a title filter may be one substring (p.filter) or several alternatives (p.filters, e.g. the English and the
+// Spanish title of the same parameter): a title matches when it contains / equals ANY of them
+function filterList(p) {
+    var out = []
+    if (p.filters && p.filters.length) { for (var i = 0; i < p.filters.length; ++i) out.push(String(p.filters[i]).toLowerCase()) }
+    else if (p.filter) out.push(String(p.filter).toLowerCase())
+    return out.length ? out : null
+}
+
+function titleMatches(title, filts, exact) {
+    for (var i = 0; i < filts.length; ++i) {
+        if (exact ? (title === filts[i]) : (title.indexOf(filts[i]) >= 0)) return true
+    }
+    return false
+}
+
+function lowerList(v) {
+    if (!v || !v.length) return null
+    var out = []
+    for (var i = 0; i < v.length; ++i) out.push(String(v[i]).toLowerCase())
+    return out
+}
+function matchesAny(text, list) {
+    for (var i = 0; i < list.length; ++i) if (text.indexOf(list[i]) >= 0) return true
+    return false
+}
+
 function daNode(da, m, id) {
     var n = { id: id }
     try { n.title = da.getObjectTitle(m, id) } catch (e) { }
@@ -720,18 +747,19 @@ var handlers = {
         var id = (typeof p.object_id === 'number') ? p.object_id : da.getBaseObjectID(m)
         var count = da.getNumberOfParameters(m, id)
         var off = p.offset || 0, lim = p.limit || 64, out = []
-        var filt = p.filter ? String(p.filter).toLowerCase() : null
+        var filts = filterList(p)
         for (var i = 0; i < count && out.length < lim; ++i) {
             var tag = da.getParameterTagByIndex(m, id, i)
-            if (filt) {
+            if (filts) {
                 var t = ''
                 try { t = String(da.getParameterTitle(m, id, tag, 128)).toLowerCase() } catch (e) { }
-                if (t.indexOf(filt) < 0) continue
+                if (!titleMatches(t, filts, !!p.exact)) continue
             }
             if (off > 0) { off--; continue }
             out.push(daParamInfo(da, m, id, tag, !!p.full))
         }
-        return { object: daNode(da, m, id), count: count, params: out }
+        return { object: daNode(da, m, id), count: count, params: out, matched: out.length,
+            filters: filts || [] }
     },
 
     da_get: function (p, dev, m) {
@@ -744,7 +772,11 @@ var handlers = {
         if (typeof p.display === 'string') da.setParameterDisplayValue(m, p.object_id, p.tag, p.display)
         else {
             var v = Number(p.value)
-            if (p.plain && da.convertParameterPlainToProcessValue) v = da.convertParameterPlainToProcessValue(m, p.object_id, p.tag, v)
+            if (p.plain) {
+                // never fall back to writing the plain number as a normalized value: that would jump to an end of the range
+                if (!da.convertParameterPlainToProcessValue) throw new Error('plain values need MIDI Remote API 1.3 (Cubase 15)')
+                v = da.convertParameterPlainToProcessValue(m, p.object_id, p.tag, v)
+            }
             da.setParameterProcessValue(m, p.object_id, p.tag, Math.max(0, Math.min(1, v)))
         }
         return daParamInfo(da, m, p.object_id, p.tag, false)
@@ -764,7 +796,169 @@ var handlers = {
             if (!q || hay.indexOf(q) >= 0) { n.depth = it[1]; found.push(n) }
             if (it[1] < maxDepth) for (var i = 0; i < (n.children || 0); ++i) queue.push([da.getChildObjectID(m, it[0], i), it[1] + 1])
         }
-        return { found: found, visited: seen }
+        var stopped = null
+        if (queue.length) stopped = (found.length >= (p.limit || 50)) ? 'limit' : 'max_nodes'
+        return { found: found, visited: seen, complete: !stopped, stopped_by: stopped, unvisited: queue.length }
+    },
+
+    // ---- bulk DirectAccess reads (one request instead of one per channel) ----
+    // Reads one parameter (by title substring or by exact tag) from many channels at once.
+    da_channels: function (p, dev, m) {
+        var da = getDA(p.root || 'mixconsole')
+        var base = (typeof p.object_id === 'number') ? p.object_id : da.getBaseObjectID(m)
+        var n = da.getNumberOfChildObjects(m, base)
+        var types = lowerList(p.types), names = lowerList(p.names)
+        var filts = filterList(p)
+        var tags = (p.tags && p.tags.length) ? p.tags : null
+        var skip = p.offset || 0, lim = p.limit || 100, plim = p.params_limit || 8
+        var rows = [], more = false
+        for (var i = 0; i < n; ++i) {
+            var id = da.getChildObjectID(m, base, i)
+            var node = daNode(da, m, id)
+            if (types && !matchesAny(String(node.type || '').toLowerCase(), types)) continue
+            if (names && !matchesAny(String(node.title || '').toLowerCase(), names)) continue
+            if (skip > 0) { skip--; continue }
+            if (rows.length >= lim) { more = true; break }
+            var row = { id: id, title: node.title, type: node.type, uid: node.uid }
+            if (tags) {
+                row.params = []
+                for (var t = 0; t < tags.length; ++t) {
+                    var info = daParamInfo(da, m, id, tags[t], false)
+                    if (info.value !== undefined || info.display !== undefined) row.params.push(info)
+                }
+            } else if (filts) {
+                row.params = []
+                var cnt = 0
+                try { cnt = da.getNumberOfParameters(m, id) } catch (e) { }
+                for (var k = 0; k < cnt && row.params.length < plim; ++k) {
+                    var tg = da.getParameterTagByIndex(m, id, k)
+                    var title = ''
+                    try { title = String(da.getParameterTitle(m, id, tg, 128)).toLowerCase() } catch (e) { }
+                    if (titleMatches(title, filts, !!p.exact)) row.params.push(daParamInfo(da, m, id, tg, false))
+                }
+            }
+            rows.push(row)
+        }
+        return { root: p.root || 'mixconsole', children: n, returned: rows.length, more: more,
+            next_offset: (p.offset || 0) + rows.length, channels: rows }
+    },
+
+    // Basic info for a list of object ids (used to check that cached ids still point to the same object).
+    da_nodes: function (p, dev, m) {
+        var da = getDA(p.root || 'mixconsole')
+        var out = []
+        var ids = p.ids || []
+        for (var i = 0; i < ids.length; ++i) {
+            try { out.push(daNode(da, m, ids[i])) } catch (e) { out.push({ id: ids[i], error: String(e) }) }
+        }
+        return { nodes: out }
+    },
+
+    // Plug-in chain of a channel: name, uid, bypass state and a few parameters of every insert.
+    da_chain: function (p, dev, m) {
+        var da = getDA(p.root || 'mixconsole')
+        var ch = p.object_id
+        var channel = daNode(da, m, ch)
+        var warnings = []
+        var container = null, how = null
+        var kids = 0
+        try { kids = da.getNumberOfChildObjects(m, ch) } catch (e) { }
+        var best = -1
+        for (var i = 0; i < kids; ++i) {
+            var cid = da.getChildObjectID(m, ch, i)
+            var cn = daNode(da, m, cid)
+            var hay = ((cn.title || '') + ' ' + (cn.type || '') + ' ' + (cn.name || '')).toLowerCase()
+            if (hay.indexOf('insert') < 0 || !(cn.children > 0)) continue
+            var score = 0
+            for (var j = 0; j < cn.children; ++j) {
+                try { if (da.getNumberOfParameters(m, da.getChildObjectID(m, cid, j)) > 0) score++ } catch (e) { }
+            }
+            if (score > best) { best = score; container = cn; how = 'name' }
+        }
+        if (typeof p.container_id === 'number') {
+            container = daNode(da, m, p.container_id); how = 'given'
+        }
+        if (!container) {  // fallback seen on Cubase 16: the insert container sits 11 ids after the channel
+            try {
+                var guess = daNode(da, m, ch + 11)
+                if (guess.children > 0) { container = guess; how = 'channel_id+11'; warnings.push('insert container guessed as channel id + 11') }
+            } catch (e) { }
+        }
+        if (!container) return { channel: channel, container: null, slots: [], warnings: ['insert container not found: use explore_host_objects on the channel and pass container_id'] }
+        var maxp = (typeof p.max_params === 'number') ? p.max_params : 8
+        var scan = p.scan_limit || 400
+        var pf = lowerList(p.params_filter)
+        var slots = []
+        var cc = container.children || 0
+        for (var s2 = 0; s2 < cc; ++s2) {
+            var pid = da.getChildObjectID(m, container.id, s2)
+            var pn = daNode(da, m, pid)
+            // Cubase 16: the container holds SLOT objects ("1", "2"... with slot parameters: activate, edit,
+            // effect type, bypass) and the plug-in itself is the slot's child object. Older layouts / other hosts:
+            // the plug-in sits directly in the container.
+            var plug = null
+            if (pn.children > 0) { try { plug = daNode(da, m, da.getChildObjectID(m, pid, 0)) } catch (e) { plug = null } }
+            var isSlot = String(pn.type || '').toLowerCase() === 'slot' || /^\d+$/.test(String(pn.title || ''))
+            var slot = { slot: s2, id: pid, slot_id: pid, name: pn.title, type: pn.type, uid: pn.uid, params_total: pn.params }
+            if (plug) {
+                slot.name = plug.title; slot.plugin_id = plug.id; slot.uid = plug.uid || pn.uid; slot.params_total = plug.params
+            } else if (isSlot) {
+                slot.empty = true; slot.name = null
+            } else {
+                slot.plugin_id = pid
+            }
+            if (!slot.name && !plug && !(pn.params > 0)) slot.empty = true
+            // slot-level switches: bypass, activate (power) and the effect-type name
+            var sp = (pn.params > 0) ? Math.min(pn.params, 64) : 0
+            for (var q0 = 0; q0 < sp; ++q0) {
+                var t0 = da.getParameterTagByIndex(m, pid, q0)
+                var tt0 = ''
+                try { tt0 = String(da.getParameterTitle(m, pid, t0, 128)) } catch (e) { }
+                var tl0 = tt0.toLowerCase()
+                if (t0 === 10004202 || t0 === 1073746025 || tl0.indexOf('bypass') >= 0) {
+                    if (slot.bypass === undefined) {
+                        var bi0 = daParamInfo(da, m, pid, t0, false)
+                        slot.bypass = { tag: t0, value: bi0.value, display: bi0.display }
+                        slot.bypassed = (typeof bi0.value === 'number') ? bi0.value > 0.5 : null
+                    }
+                } else if (t0 === 4098) {
+                    var ai = daParamInfo(da, m, pid, t0, false)
+                    slot.activate = { tag: t0, title: tt0, value: ai.value, display: ai.display }
+                } else if (t0 === 4125) {
+                    var ei = daParamInfo(da, m, pid, t0, false)
+                    slot.effect_type = ei.display
+                    if (!slot.name && ei.display && !/^(ning|no eff|kein|aucun|nessun)/i.test(String(ei.display))) slot.name = ei.display
+                }
+            }
+            if (slot.empty) { slots.push(slot); continue }
+            var obj = slot.plugin_id
+            var objParams = plug ? plug.params : pn.params
+            if (p.include_params !== false && objParams > 0) {
+                var cnt2 = Math.min(objParams, scan), keyp = []
+                for (var q = 0; q < cnt2; ++q) {
+                    var tag = da.getParameterTagByIndex(m, obj, q)
+                    var tt = ''
+                    try { tt = String(da.getParameterTitle(m, obj, tag, 128)) } catch (e) { }
+                    var tl = tt.toLowerCase()
+                    var isBypass = (tag === 10004202 || tag === 1073746025 || tl.indexOf('bypass') >= 0)
+                    if (isBypass && slot.bypass === undefined) {
+                        var bi = daParamInfo(da, m, obj, tag, false)
+                        slot.bypass = { tag: tag, value: bi.value, display: bi.display }
+                        slot.bypassed = (typeof bi.value === 'number') ? bi.value > 0.5 : null
+                        continue
+                    }
+                    if (isBypass || !tt) continue
+                    if (pf ? matchesAny(tl, pf) : true) {
+                        if (keyp.length < maxp) keyp.push(daParamInfo(da, m, obj, tag, false))
+                    }
+                    if (keyp.length >= maxp && slot.bypass !== undefined) break
+                }
+                slot.params = keyp
+            }
+            slots.push(slot)
+        }
+        return { channel: channel, container: { id: container.id, title: container.title, type: container.type, how: how },
+            slots: slots, warnings: warnings }
     },
 
     da_plugins: function (p, dev, m) {
