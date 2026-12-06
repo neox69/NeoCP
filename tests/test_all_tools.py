@@ -88,12 +88,15 @@ def args_for(name, wav):
         "get_tempo_map": {}, "meter_window": {"seconds": 0.3, "interval": 0.05},
         "listen_to_channel": {"channel": "Compressor", "seconds": 0.2}, "system_load": {"sample_s": 0.2},
         "performance_probe": {}, "project_state_check": {}, "list_plugin_slots": {"track": 0},
+        "journal_history": {}, "undo": {}, "mix_snapshot": {"name": "all_tools"}, "list_mix_snapshots": {},
+        "compare_mix_snapshots": {"a": "all_tools"},
     }
     return table.get(name, {})
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
-EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track", "listen_to_channel"}
+EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track", "listen_to_channel",
+                   "compare_mix_snapshots"}  # depends on the order in which mix_snapshot ran
 
 
 def _content_text(res):

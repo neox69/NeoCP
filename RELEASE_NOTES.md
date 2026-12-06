@@ -9,6 +9,15 @@ Claude (or any MCP client) can now see, control and **listen to** Steinberg Cuba
 
 The installer needs no admin rights and no pre-installed Python. Full guide (Spanish): `docs/CONFIGURAR_CUBASE.md`, inside the ZIP.
 
+## Próxima versión (sin publicar)
+
+### Diario de cambios y deshacer
+* **Todo lo que NeoCP escribe en Cubase queda anotado** con el valor que había antes: parámetros de plugins y de canal, faders, panorama, mute, solo y envíos. Un paso = una llamada a una herramienta; si una llamada escribe el mismo parámetro muchas veces (por ejemplo la búsqueda de `set_object_parameter_units`), el paso guarda el primer "antes" y el último "después".
+* **`journal_history`**: lo último que se ha cambiado, como "veu 2 / FabFilter Pro-C 2 / Threshold: -8.30 dB -> -12.00 dB". El diario se guarda también en `Documents/NeoCP/journal` y sobrevive a un reinicio del servidor.
+* **`undo`**: deshace el último paso (o los N últimos, o uno concreto), relee cada valor y, si Cubase ha cambiado los ids, encuentra el canal y el plugin por su nombre. El propio deshacer es un paso: otro `undo` lo rehace. No cubre automatizaciones, plugins cargados ni pistas creadas (para eso, Ctrl+Z en Cubase).
+* **`mix_snapshot` / `compare_mix_snapshots` / `list_mix_snapshots`**: foto de la mezcla (volumen, mute, solo, lectura de automatización y salida de todos los canales, más todos los parámetros de los plugins de los canales que elijas) y comparación con otra foto o con la mezcla actual, parámetro a parámetro. Sirve también para ver lo que se ha cambiado a mano.
+* `run_selftest` no deja rastro en el diario (restaura todo lo que toca).
+
 ## New in 1.4.0 (everything learned mixing two real Cubase 16 projects)
 
 ### Large projects: bulk reads, a request queue, stable references

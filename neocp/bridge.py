@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import protocol as P
+from .journal import Journal, tracks_key as journal_tracks_key
 from .link import Link
 
 logger = logging.getLogger("neocp.bridge")
@@ -98,6 +99,7 @@ class CubaseBridge:
         self._breaker_until = 0.0
         self.epoch = 0  # bumped whenever the script restarts: cached host-object ids are stale after that
         self.object_cache: Dict[str, Any] = {}  # DirectAccess channel indexes (see refs.py)
+        self.journal: Optional[Journal] = None  # change journal (set by the server; see journal.py)
 
     # ------------------------------------------------------------------ wire
     def _on_sysex(self, data: List[int]) -> None:
@@ -146,6 +148,9 @@ class CubaseBridge:
         burst cannot swamp Cubase. Read-only requests are repeated automatically after a timeout (back-off
         between tries). After several consecutive timeouts a circuit breaker pauses new requests for a few
         seconds instead of piling more work onto a Cubase that is hung or closed."""
+        j = self.journal
+        if op == "da_set" and j is not None and j.active():
+            return self._journaled_da_set(timeout, params)
         retries = READ_RETRIES if op in READ_OPS else 0
         attempt = 0
         while True:
@@ -157,6 +162,31 @@ class CubaseBridge:
                 attempt += 1
                 self.retries_done += 1
                 time.sleep(min(2.0, 0.3 * 2 ** attempt))
+
+    def _journaled_da_set(self, timeout: float, params: Dict[str, Any]) -> Any:
+        """A DirectAccess write, recorded in the change journal with the value it replaced."""
+        j = self.journal
+        root, oid, tag = params.get("root") or "selected", params.get("object_id"), params.get("tag")
+        before: Dict[str, Any] = {}
+        try:
+            with j.suspended():
+                before = self.request("da_get", root=root, object_id=oid, tag=tag, timeout=5) or {}
+        except CubaseError:
+            pass
+        res = self._request_once("da_set", timeout, params)
+        meta: Dict[str, Any] = {"parameter": before.get("title") or (res or {}).get("title")}
+        if "object_title" not in (j._group or {}).get("context", {}):
+            try:
+                with j.suspended():
+                    n = (self.request("da_nodes", root=root, ids=[oid], timeout=5).get("nodes") or [{}])[0] or {}
+                meta["object_title"] = n.get("title")
+                meta["object_uid"] = n.get("uid")
+            except CubaseError:
+                pass
+        keep = ("value", "display", "units")
+        j.record("da", {"root": root, "object_id": oid, "tag": tag},
+                 {k: before.get(k) for k in keep}, {k: (res or {}).get(k) for k in keep}, meta)
+        return res
 
     def _request_once(self, op: str, timeout: float, params: Dict[str, Any], probe: bool = False) -> Any:
         if not probe and time.time() < self._breaker_until:
@@ -355,6 +385,12 @@ class CubaseBridge:
     def set(self, key: str, value: float) -> None:
         sid = self.slot_id(key)
         value = max(0.0, min(1.0, float(value)))
+        j = self.journal
+        if j is not None and j.active() and journal_tracks_key(key):
+            pre = key.split(".", 1)[0]
+            j.record("bank", {"key": key.split(".", 1)[1], "track": self.channel_title(pre), "selected": pre == "sel"},
+                     {"value": self.value(key), "display": self.display(key)}, {"value": value},
+                     {"channel": self.channel_title(pre), "parameter": key.split(".", 1)[1]})
         if self.write_mode == "sysex":
             self.request("set", id=sid, value=value)
         else:
