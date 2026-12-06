@@ -1,6 +1,7 @@
 """NeoCP server – exposes Steinberg Cubase / Nuendo to MCP clients (Claude etc.)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ from . import music as M
 from .bridge import CubaseBridge, CubaseError, SETUP_HINT, _parse_number
 from . import refs as R
 from . import tempo as TM
+from . import journal as JR
 from . import scales as SC
 
 logging.basicConfig(level=os.environ.get("NEOCP_LOG", "INFO"),
@@ -62,6 +64,8 @@ How Cubase thinks (important):
   not land (clamped, snapped, ignored under automation Read) come back with "warnings": read them.
   measure_song_loudness measures the whole song in one continuous capture; bridge_health tells whether Cubase
   is busy, hung or closed (requests are queued, paced and retried automatically).
+* Every value NeoCP writes is recorded with the value it replaced (journal_history); undo puts back the last
+  step (one step = one tool call). Before a risky session take a mix_snapshot and compare_mix_snapshots after.
 * Values are reported with Cubase's own display strings (e.g. "-6.02 dB"), use them to verify.
 Always call get_session_info first to see tracks and transport state.
 """
@@ -87,6 +91,8 @@ def bridge(connect: bool = True) -> CubaseBridge:
                 raise CubaseError(f"cannot open MIDI ports: {e}. " + SETUP_HINT) from e
             _bridge = CubaseBridge(link)
         b = _bridge
+    if b.journal is None:
+        b.journal = JR.Journal(_journal_dir())
     if connect:
         b.ensure()
     return b
@@ -95,7 +101,17 @@ def bridge(connect: bool = True) -> CubaseBridge:
 def set_bridge(b: Optional[CubaseBridge]) -> None:
     """Inject a bridge (tests / alternative transports)."""
     global _bridge
+    if b is not None and getattr(b, "journal", None) is None:
+        d = os.environ.get("NEOCP_JOURNAL_DIR")
+        b.journal = JR.Journal(Path(d) if d else None)
     _bridge = b
+
+
+def _journal_dir() -> Optional[Path]:
+    try:
+        return _export_dir() / "journal"
+    except OSError:
+        return None
 
 
 def _ok(data: Any) -> str:
@@ -111,11 +127,19 @@ def tool(fn):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         try:
-            if exempt or _bridge is None:
-                res = fn(*a, **kw)
+            j = getattr(_bridge, "journal", None) if _bridge is not None else None
+            if j is None:
+                step = contextlib.nullcontext()
+            elif fn.__name__ == "run_selftest":
+                step = j.suspended()  # it restores everything it touches
             else:
-                with _bridge.op_lock:
+                step = j.group(fn.__name__)
+            with step:
+                if exempt or _bridge is None:
                     res = fn(*a, **kw)
+                else:
+                    with _bridge.op_lock:
+                        res = fn(*a, **kw)
             if isinstance(res, (str, list)) or type(res).__name__ == "Image":
                 return res
             return _ok(res)
@@ -1660,6 +1684,12 @@ def _num(display: Any, units: Optional[str] = None) -> Optional[float]:
     return _parse_number(text)
 
 
+def _journal_context(b: CubaseBridge, info: Optional[Dict[str, Any]]) -> None:
+    j = getattr(b, "journal", None)
+    if j is not None and info:
+        j.set_context(channel=info.get("channel"), plugin=info.get("plugin"))
+
+
 def _reread(b: CubaseBridge, root: str, object_id: int, tag: int, res: Dict[str, Any], settle: float = 0.1) -> None:
     """Replace the answer of a write by an independent re-read of the parameter. The value returned right
     after a write can be the echo of what was just written; the state that counts is what Cubase holds a
@@ -1770,6 +1800,7 @@ def set_object_parameter(object_id: Union[int, str], tag: int, value: Optional[f
         raise ValueError("give value or display")
     b = bridge()
     root, oid, info = R.resolve_object(b, object_id, root)
+    _journal_context(b, info)
     res = b.request("da_set", root=root, object_id=oid, tag=tag, value=value, display=display, plain=plain)
     _reread(b, root, oid, tag, res)
     warns = _write_warnings(b, root, oid, tag, res, value, display, plain)
@@ -1983,6 +2014,7 @@ def set_object_parameter_units(object_id: Union[int, str], tag: int, value: floa
     object_id: int id, or a name ('Lead Vocal/Pro-Q 3'). Find tags with get_object_parameters or get_chain."""
     b = bridge()
     root, oid, info = R.resolve_object(b, object_id, root)
+    _journal_context(b, info)
     target, uname = SC.canonical_unit(float(value), unit)
     meta = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=8)
     nodes = b.request("da_nodes", root=root, ids=[oid], timeout=5).get("nodes", [{}])
@@ -2647,6 +2679,226 @@ def project_state_check(names: Optional[List[str]] = None, types: Optional[List[
     if full:
         out["rows"] = [rows[k] for k in sel]
     return out
+
+
+# ============================================================ change journal, undo, mix snapshots
+
+def _step_view(st: Dict[str, Any], detail: int = 6) -> Dict[str, Any]:
+    ws = st["writes"]
+    return {"step": st["step"], "tool": st["label"], "when": time.strftime("%H:%M:%S", time.localtime(st["t"])),
+            "writes": len(ws), "undone": st.get("undone", False),
+            "changes": [JR.describe(w) for w in ws[:detail]] + ([f"... and {len(ws) - detail} more"] if len(ws) > detail else [])}
+
+
+@tool
+def journal_history(limit: int = 10, include_undone: bool = False) -> Dict[str, Any]:
+    """What NeoCP has changed in Cubase, newest first: one step per tool call, each with its writes as
+    'channel / plug-in / parameter: before -> after'. Every value write is recorded (plug-in and channel
+    parameters, faders, pans, mutes, solos, sends) with the value it replaced, so any step can be undone with
+    undo. Not recorded: automation curves, plug-ins loaded/removed, tracks created, transport."""
+    b = bridge(connect=False)
+    j = b.journal
+    if j is None:
+        return {"steps": [], "note": "journal not active"}
+    steps = j.steps(include_undone=include_undone)
+    return {"steps": [_step_view(st) for st in steps[:max(1, limit)]], "total_steps": len(steps),
+            "file": str(j._file()) if j._file() else None}
+
+
+def _restore_write(b: CubaseBridge, e: Dict[str, Any]) -> Dict[str, Any]:
+    """Put back the 'before' value of one journal entry; finds the object again if Cubase renumbered it."""
+    before = e.get("before") or {}
+    if before.get("value") is None:
+        raise CubaseError("the value before the change is unknown")
+    ctx, k = e.get("context") or {}, e.get("key") or {}
+    if e["kind"] == "da":
+        root, oid, tag = k.get("root") or "mixconsole", k.get("object_id"), k.get("tag")
+        want = ctx.get("plugin") or ctx.get("object_title")
+        try:
+            node = (b.request("da_nodes", root=root, ids=[oid], timeout=5).get("nodes") or [{}])[0] or {}
+        except CubaseError:
+            node = {}
+        title = node.get("title")
+        if want and title and str(want).lower() not in str(title).lower() and str(title).lower() not in str(want).lower():
+            if not ctx.get("channel"):
+                raise CubaseError(f"object {oid} is now '{title}', not '{want}' (ids changed) and the channel is unknown")
+            ref = f"{ctx['channel']}/{ctx['plugin']}" if ctx.get("plugin") else ctx["channel"]
+            root, oid, _ = R.resolve_object(b, ref, "mixconsole")
+        r = b.request("da_set", root=root, object_id=oid, tag=tag, value=float(before["value"]))
+        _reread(b, root, oid, tag, r)
+        return {"change": JR.describe(e), "now": f"{r.get('display')} {r.get('units') or ''}".strip()}
+    track = k.get("track")
+    if not track:
+        raise CubaseError("track name unknown")
+    if k.get("selected"):
+        _select(b, track)
+        pre = "sel"
+    else:
+        pre = b.track_prefix(_resolve_track(b, track))
+    st = b.set_and_wait(f"{pre}.{k['key']}", float(before["value"]))
+    return {"change": JR.describe(e), "now": st.get("display") or st.get("value")}
+
+
+@tool
+def undo(steps: int = 1, step: Optional[int] = None) -> Dict[str, Any]:
+    """Undo NeoCP's last change(s): puts back the values that were there before the last `steps` tool calls
+    that wrote something (or before one specific `step` from journal_history). Every value is re-read after
+    restoring. The undo is itself a step, so undo() again redoes it. Works across renumbered ids (finds the
+    channel / plug-in by name). Does not undo automation, loaded plug-ins or created tracks (use Ctrl+Z)."""
+    b = bridge()
+    j = b.journal
+    if j is None:
+        raise CubaseError("the change journal is not active")
+    pending = j.steps()
+    if step is not None:
+        targets = [s_ for s_ in pending if s_["step"] == step]
+        if not targets:
+            raise ValueError(f"step {step} not found or already undone (see journal_history)")
+    else:
+        targets = pending[:max(1, int(steps))]
+    if not targets:
+        return {"undone": [], "note": "nothing to undo"}
+    me = (j._group or {}).get("step")
+    out, failed = [], []
+    for st in targets:
+        done_ids = []
+        for e in reversed(st["writes"]):
+            if e.get("undone"):
+                continue
+            try:
+                r = _restore_write(b, e)
+                done_ids.append(e["id"])
+                out.append({"step": st["step"], "tool": st["label"], **r})
+            except (CubaseError, ValueError) as ex:
+                failed.append({"step": st["step"], "change": JR.describe(e), "error": str(ex)})
+        if done_ids:
+            j.mark_undone(done_ids, by_step=me)
+    res: Dict[str, Any] = {"undone": out, "steps": [s_["step"] for s_ in targets]}
+    if failed:
+        res["failed"] = failed
+    return res
+
+
+def _snapshot_dir() -> Path:
+    d = _export_dir() / "snapshots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _take_snapshot(b: CubaseBridge, chains_for: Optional[List[Union[int, str]]], max_params: int) -> Dict[str, Any]:
+    chans: Dict[str, Dict[str, Any]] = {}
+    off = 0
+    while True:
+        r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[1025, 1027, 1028, 4014, 4102],
+                      timeout=25)
+        for c in r.get("channels", []):
+            key = c.get("uid") or str(c.get("id"))
+            chans[key] = {"name": c.get("title"), "type": c.get("type"), "id": c.get("id"),
+                          "params": {str(p_.get("tag")): {"title": p_.get("title"), "value": p_.get("value"),
+                                                          "display": p_.get("display")} for p_ in c.get("params", [])}}
+        if not r.get("more") or not r.get("channels"):
+            break
+        off = r["next_offset"]
+    plugins: Dict[str, Dict[str, Any]] = {}
+    for ref in chains_for or []:
+        ch = dict(R.resolve_channel(b, ref))
+        if not ch.get("title"):  # referenced by id: look its name up, so the snapshot says which channel it is
+            try:
+                n = (b.request("da_nodes", root="mixconsole", ids=[ch["id"]], timeout=5).get("nodes") or [{}])[0] or {}
+                ch["title"], ch["uid"] = n.get("title"), ch.get("uid") or n.get("uid")
+            except CubaseError:
+                pass
+        chain = b.request("da_chain", root="mixconsole", object_id=ch["id"], include_params=False, timeout=30)
+        for sl in chain.get("slots", []):
+            if sl.get("empty") or not sl.get("name"):
+                continue
+            oid = sl.get("plugin_id") or sl.get("id")
+            prm = b.request("da_params", root="mixconsole", object_id=oid, limit=max_params, timeout=30).get("params", [])
+            pkey = f"{ch.get('uid') or ch['id']}|{sl.get('slot')}|{sl.get('name')}"
+            plugins[pkey] = {"channel": ch.get("title"), "slot": sl.get("slot"), "plugin": sl.get("name"),
+                             "object_id": oid,
+                             "params": {str(p_.get("tag")): {"title": p_.get("title"), "value": p_.get("value"),
+                                                             "display": f"{p_.get('display')} {p_.get('units') or ''}".strip()}
+                                        for p_ in prm}}
+    return {"t": time.time(), "when": time.strftime("%Y-%m-%d %H:%M:%S"), "chains_for": list(chains_for or []),
+            "channels": chans, "plugins": plugins}
+
+
+@tool
+def mix_snapshot(name: Optional[str] = None, chains_for: Optional[List[Union[int, str]]] = None,
+                 max_params: int = 600) -> Dict[str, Any]:
+    """Save a SNAPSHOT of the mix to a file: volume, mute, solo, read-automation and output of every channel,
+    plus every parameter of every plug-in of the channels in chains_for (names or ids; e.g. ['veu 2',
+    'G- VEU PRINCIPAL']). Compare it later with compare_mix_snapshots to see exactly what changed (by NeoCP or by
+    hand). Reading only."""
+    b = bridge()
+    snap = _take_snapshot(b, chains_for, max_params)
+    nm = re.sub(r"[^\w\-]+", "_", name or time.strftime("mix_%Y%m%d_%H%M%S")).strip("_")
+    path = _snapshot_dir() / f"{nm}.json"
+    path.write_text(json.dumps(snap, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    return {"snapshot": nm, "file": str(path), "channels": len(snap["channels"]), "plugins": len(snap["plugins"]),
+            "plugin_parameters": sum(len(p_["params"]) for p_ in snap["plugins"].values())}
+
+
+@tool
+def list_mix_snapshots() -> Dict[str, Any]:
+    """Saved mix snapshots (newest first)."""
+    files = sorted(_snapshot_dir().glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    return {"snapshots": [{"name": f.stem, "saved": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime))}
+                          for f in files[:50]]}
+
+
+def _diff_params(a: Dict[str, Any], b_: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out = []
+    for tag in sorted(set(a) | set(b_), key=lambda x: (len(x), x)):
+        pa, pb = a.get(tag), b_.get(tag)
+        if pa is None or pb is None:
+            continue
+        va, vb = pa.get("value"), pb.get("value")
+        if pa.get("display") != pb.get("display") or (va is not None and vb is not None and abs(float(va) - float(vb)) > 1e-4):
+            out.append({"parameter": pa.get("title") or pb.get("title"), "tag": int(tag) if str(tag).isdigit() else tag,
+                        "before": pa.get("display"), "after": pb.get("display")})
+    return out
+
+
+@tool
+def compare_mix_snapshots(a: str, b: Optional[str] = None, limit: int = 200) -> Dict[str, Any]:
+    """What changed between two mix snapshots (b omitted = the mix as it is NOW, reading the same plug-in chains
+    that snapshot a covered): per channel volume / mute / solo / read / output, and per plug-in every parameter
+    'before -> after'. Also channels that appeared or disappeared."""
+    def load(n: str) -> Dict[str, Any]:
+        f = _snapshot_dir() / f"{n}.json"
+        if not f.exists():
+            raise ValueError(f"snapshot '{n}' not found (list_mix_snapshots)")
+        return json.loads(f.read_text(encoding="utf-8"))
+    sa = load(a)
+    if b is None:
+        sb = _take_snapshot(bridge(), sa.get("chains_for"), 600)
+        b_name = "now"
+    else:
+        sb, b_name = load(b), b
+    changes: List[Dict[str, Any]] = []
+    for key in sa["channels"]:
+        if key in sb["channels"]:
+            for d in _diff_params(sa["channels"][key]["params"], sb["channels"][key]["params"]):
+                changes.append({"channel": sb["channels"][key]["name"], **d})
+    added = [v["name"] for k, v in sb["channels"].items() if k not in sa["channels"]]
+    removed = [v["name"] for k, v in sa["channels"].items() if k not in sb["channels"]]
+    plug_changes: List[Dict[str, Any]] = []
+    for key, pa in sa.get("plugins", {}).items():
+        pb = sb.get("plugins", {}).get(key)
+        if pb is None:
+            plug_changes.append({"channel": pa["channel"], "plugin": pa["plugin"], "change": "no longer in that slot"})
+            continue
+        for d in _diff_params(pa["params"], pb["params"]):
+            plug_changes.append({"channel": pa["channel"], "plugin": pa["plugin"], **d})
+    for key, pb in sb.get("plugins", {}).items():
+        if key not in sa.get("plugins", {}):
+            plug_changes.append({"channel": pb["channel"], "plugin": pb["plugin"], "change": "new in that slot"})
+    total = len(changes) + len(plug_changes)
+    return {"a": a, "b": b_name, "a_when": sa.get("when"), "b_when": sb.get("when"), "differences": total,
+            "channels": changes[:limit], "plugins": plug_changes[:limit], "channels_added": added,
+            "channels_removed": removed, "truncated": total > 2 * limit}
 
 
 @tool
