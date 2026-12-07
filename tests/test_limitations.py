@@ -294,22 +294,20 @@ def test_list_plugin_slots_has_plugin_names(mock_bridge):
 
 
 class StateFake(FakeCubase):
-    """Mixer with a soloed group, a muted bus and children, to check the cascade logic."""
+    """A mixer: (name, type, id, mute flag, solo flag, output)."""
     ROWS = [
         ("Kick", "AudioChannel", 1, False, False, "G - BOMBO"),
         ("Snare", "AudioChannel", 2, False, False, "G - BOMBO"),
         ("G - BOMBO", "GroupChannel", 3, False, False, "G - BATERIA"),
         ("G - BATERIA", "GroupChannel", 4, True, False, "Stereo Out"),   # muted bus
         ("Vox", "AudioChannel", 5, False, False, "G - VOCES"),
-        ("G - VOCES", "GroupChannel", 6, False, True, "Stereo Out"),     # soloed bus
+        ("G - VOCES", "GroupChannel", 6, False, False, "Stereo Out"),
         ("Lonely", "AudioChannel", 7, True, False, "Stereo Out"),        # muted itself
     ]
 
     def request(self, op, timeout=None, **p):
         if op != "da_channels":
             return super().request(op, timeout=timeout, **p)
-        if p.get("filters"):
-            return {"channels": [], "more": False}
         ch = []
         for name, typ, i, mute, solo, out in self.ROWS:
             ch.append({"id": i, "title": name, "type": typ, "uid": f"u{i}", "params": [
@@ -318,20 +316,55 @@ class StateFake(FakeCubase):
         return {"channels": ch, "more": False}
 
 
-def test_project_state_check_cascade():
-    b = StateFake()
+class SoloFake(StateFake):
+    """What Cubase 16 really reports with the kick soloed: the kick and every bus above it show solo, and EVERY
+    other channel shows its mute ON (the solo's silence looks exactly like a mute)."""
+    ROWS = [
+        ("Kick", "AudioChannel", 1, False, True, "G - BOMBO"),
+        ("Snare", "AudioChannel", 2, True, False, "G - BOMBO"),
+        ("G - BOMBO", "GroupChannel", 3, False, True, "G - BATERIA"),
+        ("G - BATERIA", "GroupChannel", 4, False, True, "Stereo Out"),
+        ("Vox", "AudioChannel", 5, True, False, "G - VOCES"),
+        ("G - VOCES", "GroupChannel", 6, True, False, "Stereo Out"),
+    ]
+
+
+def _state(fake_cls, **kw):
+    b = fake_cls()
     S.set_bridge(b)
     try:
-        r = json.loads(S.project_state_check(full=True))
+        return json.loads(S.project_state_check(**kw)), b
     finally:
         S.set_bridge(None)
-    assert r["soloed"] == ["G - VOCES"] and set(r["muted"]) == {"G - BATERIA", "Lonely"}
-    assert {x["channel"] for x in r["silenced_by_parent"]} == {"Kick", "Snare", "G - BOMBO"}
-    assert {x["channel"] for x in r["silenced_by_parent"] if x["because_muted"] == "G - BATERIA"} >= {"Kick"}
-    assert r["heard_via_parent_solo"] == [{"channel": "Vox", "parent_in_solo": "G - VOCES"}]
+
+
+def test_project_state_without_solo():
+    r, _ = _state(StateFake, full=True)
+    assert r["solo_active"] is False
+    assert set(r["muted"]) == {"G - BATERIA", "Lonely"}
+    assert {x["channel"] for x in r["silenced_by_muted_bus"]} == {"Kick", "Snare", "G - BOMBO"}
     kick = next(x for x in r["rows"] if x["name"] == "Kick")
-    assert kick["audible_path"] is False and kick["parent"] == "G - BOMBO"
-    assert any("SOLO" in i for i in r["issues"])
+    assert kick["audible"] is False and kick["parents"][:2] == ["G - BOMBO", "G - BATERIA"]
+    vox = next(x for x in r["rows"] if x["name"] == "Vox")
+    assert vox["audible"] is True
+
+
+def test_project_state_with_solo_does_not_call_it_mute():
+    r, _ = _state(SoloFake, full=True)
+    assert r["solo_active"] is True and r["heard"] == ["Kick"]
+    assert "muted" not in r  # with a solo on, mutes cannot be read: they are not reported
+    assert set(r["silenced_by_solo"]) == {"Snare", "Vox", "G - VOCES"}
+    assert "SOLO active" in r["issues"][0] and "Kick" in r["issues"][0]
+    assert next(x for x in r["rows"] if x["name"] == "Vox")["mute"] is None
+
+
+def test_channel_audible_explains_the_solo():
+    b = SoloFake()
+    ok, why = S._channel_audible(b, 5)
+    assert ok is False and "SOLO" in why and "Kick" in why
+    assert S._channel_audible(b, 1) == (True, "")
+    ok, why = S._channel_audible(StateFake(), 1)
+    assert ok is False and "G - BATERIA" in why
 
 
 def test_project_state_check_with_mock(mock_bridge):

@@ -107,7 +107,7 @@ def resolve_object(b: CubaseBridge, ref: Ref, root: str = "selected") -> Tuple[s
     chan_text, sep, plug_text = text.partition("/")
     ch = resolve_channel(b, chan_text)
     if not sep or not plug_text.strip():
-        return "mixconsole", ch["id"], {"channel": ch["title"], "uid": ch["uid"]}
+        return "mixconsole", ch["id"], {"channel": ch["title"], "uid": ch["uid"], "channel_id": ch["id"]}
     name, nth = _split_nth(plug_text)
     chain = b.request("da_chain", root="mixconsole", object_id=ch["id"], include_params=False, timeout=15)
     slots = [{**s, "slot_id": s.get("slot_id") or s.get("id"), "id": s.get("plugin_id") or s.get("id"), "type": "plug-in"}
@@ -115,4 +115,4 @@ def resolve_object(b: CubaseBridge, ref: Ref, root: str = "selected") -> Tuple[s
     slot = _pick(slots, name, nth, "plug-in", key="name")
     obj = slot["id"]  # Cubase 16: the plug-in object is the child of the slot object
     return "mixconsole", obj, {"channel": ch["title"], "plugin": slot["name"], "slot": slot.get("slot"),
-                               "slot_object_id": slot.get("slot_id") or slot["id"]}
+                               "slot_object_id": slot.get("slot_id") or slot["id"], "channel_id": ch["id"]}

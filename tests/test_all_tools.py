@@ -90,13 +90,15 @@ def args_for(name, wav):
         "performance_probe": {}, "project_state_check": {}, "list_plugin_slots": {"track": 0},
         "journal_history": {}, "undo": {}, "mix_snapshot": {"name": "all_tools"}, "list_mix_snapshots": {},
         "compare_mix_snapshots": {"a": "all_tools"},
+        "ab_prepare": {"changes": [{"object": 7, "tag": 4300, "value": 0.6}], "level_match": False, "open_panel": False},
+        "ab_switch": {"side": "A"}, "ab_finish": {"keep": "A"}, "ab_status": {},
     }
     return table.get(name, {})
 
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
 EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track", "listen_to_channel",
-                   "compare_mix_snapshots"}  # depends on the order in which mix_snapshot ran
+                   "compare_mix_snapshots", "ab_switch", "ab_finish"}  # depends on the order in which mix_snapshot ran
 
 
 def _content_text(res):

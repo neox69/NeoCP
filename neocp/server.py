@@ -25,6 +25,7 @@ from .bridge import CubaseBridge, CubaseError, SETUP_HINT, _parse_number
 from . import refs as R
 from . import tempo as TM
 from . import journal as JR
+from . import ab as AB
 from . import scales as SC
 
 logging.basicConfig(level=os.environ.get("NEOCP_LOG", "INFO"),
@@ -64,6 +65,8 @@ How Cubase thinks (important):
   not land (clamped, snapped, ignored under automation Read) come back with "warnings": read them.
   measure_song_loudness measures the whole song in one continuous capture; bridge_health tells whether Cubase
   is busy, hung or closed (requests are queued, paced and retried automatically).
+* To decide a change BY EAR use ab_prepare: it opens an A/B panel in the browser with matched loudness;
+  the user switches and decides there (ab_status tells you the decision). One change per comparison.
 * Every value NeoCP writes is recorded with the value it replaced (journal_history); undo puts back the last
   step (one step = one tool call). Before a risky session take a mix_snapshot and compare_mix_snapshots after.
 * Values are reported with Cubase's own display strings (e.g. "-6.02 dB"), use them to verify.
@@ -2565,6 +2568,10 @@ def listen_to_cubase(start_bar: float = 1.0, bars: float = 8.0, device: Optional
     rep = _finish_analysis(audio, sr, f"Cubase bars {start_bar}-{start_bar + bars} via '{rec.device_name}'",
                            analyses, target_lufs, bpm, start_bar, bar_fn=timing.bar_at, playing=True)
     rep.update(timing.info())
+    if solo_track is None:
+        sw = _solo_warning(b)
+        if sw:
+            rep.setdefault("warnings", []).insert(0, sw)
     if solo_track is not None:
         rep["soloed_track"] = (b.objects.get(solo_pre) or {}).get("title")
     return rep
@@ -2584,16 +2591,22 @@ def _display_of(c: Dict[str, Any], tag: int) -> Optional[str]:
     return None
 
 
-@tool
-def project_state_check(names: Optional[List[str]] = None, types: Optional[List[str]] = None,
-                        full: bool = False) -> Dict[str, Any]:
-    """State of EVERY channel of the project in a few requests (not only the 32 of the current bank): mute, solo,
-    'solo defeat' (anular solo), read-automation and output routing, and what follows from them: channels that
-    are soloed, muted, silenced because their parent bus is muted, or heard only because a parent is soloed (a
-    group's solo lights up its children in cascade). Run it before measuring or listening, so a muted kick or a
-    forgotten solo is found before it spoils a measurement. names / types filter channels (substrings);
-    full=True returns one row per channel. Language independent (works on tags, not on titles)."""
-    b = bridge()
+_BUS_TYPES = ("group", "fx", "output", "vca", "input")
+
+
+def _is_bus(t: Any) -> bool:
+    t = str(t or "").lower()
+    return any(k in t for k in _BUS_TYPES)
+
+
+def _mixer_state(b: CubaseBridge, types: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Mute / solo / read / output of every channel, and what can actually be HEARD.
+
+    Cubase facts this relies on (checked on Cubase 16): while any solo is active, every channel outside the solo
+    reports its mute parameter ON, exactly like a real mute, so the two cannot be told apart through the API;
+    and soloing a track also lights the solo of every bus above it (up to Master). So:
+    * no solo active: a channel is heard when neither it nor any bus above it is muted;
+    * solo active: only the channels on the solo path are heard; mute flags mean nothing until the solo is off."""
     rows: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     off, requests = 0, 0
@@ -2604,80 +2617,118 @@ def project_state_check(names: Optional[List[str]] = None, types: Optional[List[
         for c in r.get("channels", []):
             key = c.get("uid") or str(c.get("id"))
             rows[key] = {"id": c.get("id"), "name": c.get("title"), "type": c.get("type"),
-                         "mute": _flag_of(c, 1027), "solo": _flag_of(c, 1028), "read": _flag_of(c, 4014),
-                         "output": _display_of(c, 4102)}
+                         "mute_flag": _flag_of(c, 1027), "solo": _flag_of(c, 1028), "read": _flag_of(c, 4014),
+                         "output": _display_of(c, 4102), "bus": _is_bus(c.get("type"))}
             order.append(key)
         if not r.get("more") or not r.get("channels"):
             break
         off = r["next_offset"]
-    defeat: Dict[str, bool] = {}
-    try:  # 'solo defeat' has no fixed tag we know: find it by title in either language
-        off = 0
-        while True:
-            r = b.request("da_channels", root="mixconsole", offset=off, limit=60,
-                          filters=_title_filters("solo defeat"), types=types, params_limit=2, timeout=25)
-            requests += 1
-            for c in r.get("channels", []):
-                for prm in c.get("params", []):
-                    if prm.get("value") is not None and "defeat" in str(prm.get("title", "")).lower() + "anular":
-                        defeat[c.get("uid") or str(c.get("id"))] = float(prm["value"]) > 0.5
-            if not r.get("more") or not r.get("channels"):
-                break
-            off = r["next_offset"]
-    except CubaseError:
-        pass
-    by_name = {v["name"]: k for k, v in rows.items() if v["name"]}
+    by_name: Dict[str, str] = {}
+    for k in order:
+        by_name.setdefault(str(rows[k]["name"]).lower(), k)
 
     def parent(v: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        out = str(v.get("output") or "")
-        hit = by_name.get(out)
-        if hit is None:  # the display may add text around the bus name
-            hit = next((k for n, k in by_name.items() if n and n.lower() == out.lower()), None)
+        hit = by_name.get(str(v.get("output") or "").lower())
         return rows.get(hit) if hit else None
 
-    def ancestors(v: Dict[str, Any]) -> List[Dict[str, Any]]:
+    for k in order:
+        v = rows[k]
         chain, seen, cur = [], set(), v
-        while True:
+        while len(chain) < 16:
             par = parent(cur)
-            if not par or id(par) in seen or len(chain) > 12:
-                return chain
+            if not par or id(par) in seen:
+                break
             seen.add(id(par))
             chain.append(par)
             cur = par
+        v["parents"] = [p_["name"] for p_ in chain]
+        v["_chain"] = chain
+    solo_active = any(rows[k]["solo"] for k in order)
+    for k in order:
+        v = rows[k]
+        if solo_active:
+            v["audible"] = bool(v["solo"])
+            v["why_silent"] = None if v["audible"] else "silenced by the active solo"
+            v["mute"] = None  # unknown: Cubase reports the solo's silence as mute
+        else:
+            v["mute"] = bool(v["mute_flag"])
+            muted_parent = next((p_["name"] for p_ in v["_chain"] if p_["mute_flag"]), None)
+            v["audible"] = not v["mute"] and muted_parent is None
+            v["why_silent"] = ("muted" if v["mute"] else f"bus '{muted_parent}' is muted" if muted_parent else None)
+    for k in order:
+        rows[k].pop("_chain", None)
+    return {"rows": rows, "order": order, "solo_active": solo_active, "requests": requests}
 
+
+def _solo_warning(b: CubaseBridge) -> Optional[str]:
+    """A warning when a solo is active (a measurement of 'the song' would only contain the soloed tracks)."""
+    try:
+        st = _mixer_state(b)
+    except CubaseError:
+        return None
+    if not st["solo_active"]:
+        return None
+    heard = [r["name"] for r in st["rows"].values() if r["solo"] and not r["bus"]]
+    return (f"A SOLO is active in Cubase: this capture only contains {heard[:10]}{' ...' if len(heard) > 10 else ''}, "
+            "not the whole mix.")
+
+
+def _channel_audible(b: CubaseBridge, channel_id: int) -> Tuple[bool, str]:
+    """Can this channel be heard right now? (False, reason) when a solo or a mute keeps it silent."""
+    st = _mixer_state(b)
+    v = next((r for r in st["rows"].values() if r["id"] == channel_id), None)
+    if v is None:
+        return True, ""
+    if v["audible"]:
+        return True, ""
+    if st["solo_active"]:
+        heard = [r["name"] for r in st["rows"].values() if r["solo"] and not r["bus"]]
+        return False, (f"'{v['name']}' is not heard: a SOLO is active in Cubase and only these tracks sound: "
+                       f"{heard[:12]}{' ...' if len(heard) > 12 else ''}. Turn the solo off (or solo '{v['name']}') first.")
+    return False, f"'{v['name']}' is not heard: {v['why_silent']}. Unmute it first."
+
+
+@tool
+def project_state_check(names: Optional[List[str]] = None, types: Optional[List[str]] = None,
+                        full: bool = False) -> Dict[str, Any]:
+    """What can be HEARD in the project right now, for EVERY channel (not only the 32 of the current bank).
+    If a solo is active, it says so first and lists the tracks that sound: while a solo is on, Cubase reports
+    every other channel as muted, so mutes are NOT reported then (they cannot be told apart from the solo's
+    silence). Without a solo: muted channels and channels silenced because a bus above them is muted. Also
+    channels routed straight to the main output. Run it before measuring or listening. names / types filter the
+    rows (substrings); full=True returns one row per channel (audible, why_silent, parents, output...)."""
+    b = bridge()
+    st = _mixer_state(b, types)
+    rows, order = st["rows"], st["order"]
     want = [n.lower() for n in (names or [])]
     sel = [k for k in order if not want or any(w in str(rows[k]["name"]).lower() for w in want)]
-    for k in sel:
-        v = rows[k]
-        v["solo_defeat"] = defeat.get(k)
-        anc = ancestors(v)
-        v["parent"] = anc[0]["name"] if anc else None
-        v["parent_muted"] = next((a["name"] for a in anc if a["mute"]), None)
-        v["parent_solo"] = next((a["name"] for a in anc if a["solo"]), None)
-        v["audible_path"] = not v["mute"] and v["parent_muted"] is None
-    soloed = [rows[k]["name"] for k in sel if rows[k]["solo"]]
-    muted = [rows[k]["name"] for k in sel if rows[k]["mute"]]
-    silenced = [{"channel": rows[k]["name"], "because_muted": rows[k]["parent_muted"]} for k in sel
-                if not rows[k]["mute"] and rows[k]["parent_muted"]]
-    via_parent = [{"channel": rows[k]["name"], "parent_in_solo": rows[k]["parent_solo"]} for k in sel
-                  if rows[k]["parent_solo"] and not rows[k]["solo"]]
-    direct = [rows[k]["name"] for k in sel if str(rows[k]["output"] or "").lower().replace(" ", "") in
-              ("stereoout", "stereo out", "salidaestéreo", "stereoout1") and "Output" not in str(rows[k]["type"])]
     issues: List[str] = []
-    if soloed:
-        issues.append(f"{len(soloed)} channel(s) in SOLO: everything else is silent: {soloed[:20]}")
-    if via_parent:
-        issues.append(f"{len(via_parent)} channel(s) are heard only because a parent bus is in solo (cascade)")
-    if silenced:
-        issues.append(f"{len(silenced)} channel(s) are not muted themselves but their parent bus is: {silenced[:10]}")
-    if muted:
-        issues.append(f"{len(muted)} muted channel(s): {muted[:40]}")
-    out: Dict[str, Any] = {"channels": len(sel), "requests": requests, "soloed": soloed, "muted": muted,
-                           "silenced_by_parent": silenced, "heard_via_parent_solo": via_parent,
-                           "routed_directly_to_main_output": direct[:40], "issues": issues or ["Nothing muted or soloed."],
-                           "solo_defeat_readable": bool(defeat)}
+    out: Dict[str, Any] = {"channels": len(sel), "requests": st["requests"], "solo_active": st["solo_active"]}
+    if st["solo_active"]:
+        sources = [rows[k]["name"] for k in order if rows[k]["solo"] and not rows[k]["bus"]]
+        buses = [rows[k]["name"] for k in order if rows[k]["solo"] and rows[k]["bus"]]
+        out["heard"] = sources
+        out["solo_path_buses"] = buses
+        out["silenced_by_solo"] = [rows[k]["name"] for k in sel if not rows[k]["audible"]]
+        issues.append(f"SOLO active: only {len(sources)} track(s) sound ({', '.join(map(str, sources[:12]))}"
+                      f"{' ...' if len(sources) > 12 else ''}); everything else is silent. Mutes cannot be read "
+                      "while a solo is on.")
+    else:
+        muted = [rows[k]["name"] for k in sel if rows[k]["mute"]]
+        by_parent = [{"channel": rows[k]["name"], "because": rows[k]["why_silent"]} for k in sel
+                     if not rows[k]["mute"] and not rows[k]["audible"]]
+        out["muted"] = muted
+        out["silenced_by_muted_bus"] = by_parent
+        if muted:
+            issues.append(f"{len(muted)} muted channel(s): {muted[:40]}")
+        if by_parent:
+            issues.append(f"{len(by_parent)} channel(s) not muted themselves but silent because a bus above is muted")
+    direct = [rows[k]["name"] for k in sel if str(rows[k]["output"] or "").lower().replace(" ", "") in
+              ("stereoout", "salidaestéreo", "stereoout1") and "output" not in str(rows[k]["type"]).lower()]
+    out["routed_directly_to_main_output"] = direct[:40]
+    out["issues"] = issues or ["No solo active and nothing muted: everything sounds."]
     if full:
-        out["rows"] = [rows[k] for k in sel]
+        out["rows"] = [{k2: v2 for k2, v2 in rows[k].items() if k2 != "mute_flag"} for k in sel]
     return out
 
 
@@ -2899,6 +2950,288 @@ def compare_mix_snapshots(a: str, b: Optional[str] = None, limit: int = 200) -> 
     return {"a": a, "b": b_name, "a_when": sa.get("when"), "b_when": sb.get("when"), "differences": total,
             "channels": changes[:limit], "plugins": plug_changes[:limit], "channels_added": added,
             "channels_removed": removed, "truncated": total > 2 * limit}
+
+
+# ============================================================ A/B comparison with matched loudness
+
+_ab: Dict[str, Any] = {"session": None, "panel": None}
+
+
+def _ab_apply(b: CubaseBridge) -> Any:
+    def apply(params: List[Dict[str, Any]], side: str) -> None:
+        j = b.journal
+        ctx = j.suspended() if j is not None else contextlib.nullcontext()
+        with ctx:  # switching is not a mix change: only the final decision goes to the journal
+            for p_ in params:
+                b.request("da_set", root=p_["root"], object_id=p_["object_id"], tag=p_["tag"],
+                          value=float(p_[side.lower()]["value"]))
+    return apply
+
+
+def _ab_panel(b: CubaseBridge) -> "AB.Panel":
+    if _ab["panel"] is None:
+        _ab["panel"] = AB.Panel(lambda: _ab["session"], b.op_lock, int(os.environ.get("NEOCP_AB_PORT", "0") or 0))
+    return _ab["panel"]
+
+
+def _ab_close_decided(b: CubaseBridge) -> Optional[Dict[str, Any]]:
+    """A comparison decided from the panel: write the decision to the journal and close it."""
+    s = _ab["session"]
+    if s is None or not s.decision:
+        return None
+    _ab["session"] = None
+    j = b.journal
+    if s.decision == "B" and j is not None:
+        for p_ in s.params:
+            j.record("da", {"root": p_["root"], "object_id": p_["object_id"], "tag": p_["tag"]}, p_["a"], p_["b"],
+                     {"channel": p_.get("channel"), "plugin": p_.get("plugin"), "parameter": p_.get("parameter"),
+                      "tool": "ab_compare"})
+    return {"label": s.label, "kept": s.decision, "switches": s.switches,
+            "result": "the change stays (B), recorded in the journal: undo() reverts it" if s.decision == "B"
+            else "everything is back as it was (A)"}
+
+
+def _ab_record(b: CubaseBridge, s_apply: Any, params: List[Dict[str, Any]], side: str, start: Any,
+               seconds: float, device: Optional[str]) -> Tuple[Any, int]:
+    """Play `seconds` from `start` with side A or B applied and record Cubase's output."""
+    from . import capture
+    s_apply(params, side)
+    if start is not None:
+        b.request("time", locator="cursor", value=str(start))
+    time.sleep(0.15)
+    rec = capture.Recorder(device).start()
+    t_rec = time.time()
+    t_play = t_rec
+    try:
+        b.set("transport.play", 1.0)
+        b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+        t_play = time.time()
+        time.sleep(seconds + 0.25)
+    finally:
+        _transport_stop(b)
+        audio, sr = rec.stop()
+    lead = int(max(0.0, t_play - t_rec + 0.15) * sr)  # skip the first 150 ms of playback
+    return audio[lead: lead + int(seconds * sr)], sr
+
+
+def _ab_measure(b: CubaseBridge, s_apply: Any, params: List[Dict[str, Any]], side: str, start: Any,
+                seconds: float, device: Optional[str]) -> float:
+    from . import audio as A
+    audio, sr = _ab_record(b, s_apply, params, side, start, seconds, device)
+    return float(A.loudness(audio, sr)["integrated_lufs"])
+
+
+@tool
+def ab_prepare(changes: List[Dict[str, Any]], label: str = "", mode: str = "audio", level_match: bool = True,
+               seconds: float = 8.0, match_channel: Optional[Union[int, str]] = None, blind: bool = False,
+               open_panel: bool = True, device: Optional[str] = None) -> Dict[str, Any]:
+    """Set up an A/B to decide a change BY EAR: A = as it is now, B = with `changes` applied, and open a panel in
+    the browser with two big buttons (keys A / B / space) and "keep A / keep B".
+    mode="audio" (default): records the same passage (from the cursor, `seconds` long) once with A and once with
+    B; the panel loops both recordings IN SYNC and switching is instant, at the same spot, without Cubase. Loudness
+    is matched by turning the louder clip down in the player: the mix is not touched. Cubase is left as it was (A)
+    until you decide. mode="live": switches the parameters in Cubase while it plays (for long listening); loudness
+    is matched with the fader of match_channel (default: the channel of the first change).
+    changes = [{"object": "veu 2/Pro-C 2" (or id), "tag": 4202, and ONE of "value" (normalized), "display"
+    ("-12"), or "units": -12 with "unit": "dB"}...]; several changes go together. blind=True names the buttons
+    1 / 2 in random order and reveals which was the change after deciding. Switching is not recorded in the
+    journal; the decision is (keep B -> undo() can revert it)."""
+    b = bridge()
+    closed = _ab_close_decided(b)
+    if _ab["session"] is not None:
+        raise ValueError("there is an open comparison: decide it in the panel or call ab_finish(keep='A'|'B') first")
+    if not changes:
+        raise ValueError("give at least one change")
+    pnl = _ab["panel"]
+    if (mode == "audio" or level_match) and pnl is not None and pnl.is_playing():
+        raise CubaseError("El panel A/B está sonando y se grabaría a sí mismo (sale por el mismo dispositivo que se "
+                          "graba): pulsa ■ Parar en el panel, o cierra su pestaña, y vuelve a intentarlo.")
+    apply = _ab_apply(b)
+    params: List[Dict[str, Any]] = []
+    j = b.journal
+    sus = j.suspended() if j is not None else contextlib.nullcontext()
+    with sus:
+        for ch in changes:
+            ref = ch.get("object", ch.get("object_id"))
+            if ref is None or ch.get("tag") is None:
+                raise ValueError("each change needs object and tag")
+            root, oid, info = R.resolve_object(b, ref, ch.get("root", "mixconsole"))
+            tag = int(ch["tag"])
+            a = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=8)
+            if "units" in ch:
+                set_object_parameter_units.__wrapped__(oid, tag, float(ch["units"]), ch.get("unit"), root)
+            elif "display" in ch:
+                b.request("da_set", root=root, object_id=oid, tag=tag, display=str(ch["display"]))
+            elif "value" in ch:
+                b.request("da_set", root=root, object_id=oid, tag=tag, value=float(ch["value"]))
+            else:
+                raise ValueError("each change needs value, display or units")
+            time.sleep(0.08)
+            bb = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=8)
+            show = lambda r: f"{r.get('display')} {r.get('units') or ''}".strip()  # noqa: E731
+            params.append({"root": root, "object_id": oid, "tag": tag, "channel": info.get("channel"),
+                           "channel_id": info.get("channel_id"),
+                           "plugin": info.get("plugin"), "parameter": a.get("title"),
+                           "label": " / ".join(x for x in (info.get("channel"), info.get("plugin"), a.get("title")) if x),
+                           "a": {"value": a.get("value"), "display": show(a)},
+                           "b": {"value": bb.get("value"), "display": show(bb)}})
+        level: Dict[str, Any] = {}
+        warnings: List[str] = []
+        clips: Dict[str, bytes] = {}
+        if mode == "audio" or level_match:
+            # never record 20 s of something else: the channel being changed must be heard
+            for p_ in params:
+                cid = p_.get("channel_id")
+                if cid is not None:
+                    ok, why = _channel_audible(b, cid)
+                    if not ok:
+                        apply(params, "A")  # leave Cubase as it was
+                        raise CubaseError(why)
+                    break
+        clip_gain = {"A": 0.0, "B": 0.0}
+        if mode == "audio":
+            try:
+                from . import audio as A
+                if _flag(b, "transport.play"):
+                    _transport_stop(b)
+                start = _settled_transport(b).get("cursor")
+                rec_a = _ab_record(b, apply, params, "A", start, seconds, device)
+                rec_b = _ab_record(b, apply, params, "B", start, seconds, device)
+                if start is not None:
+                    b.request("time", locator="cursor", value=str(start))
+                apply(params, "A")  # Cubase stays as it was until the decision
+                la = float(A.loudness(rec_a[0], rec_a[1])["integrated_lufs"])
+                lb = float(A.loudness(rec_b[0], rec_b[1])["integrated_lufs"])
+                if not (math.isfinite(la) and math.isfinite(lb)):
+                    raise CubaseError("silence captured: check the listening input (Voicemeeter) and put the cursor "
+                                      "where the change is audible")
+                health: Dict[str, Any] = {}
+                _audio_health(health, rec_b[0], rec_b[1], True)
+                warnings += health.get("warnings", [])
+                diff = round(lb - la, 2)
+                level = {"lufs_A": round(la, 2), "lufs_B": round(lb, 2), "B_minus_A_db": diff}
+                if level_match and abs(diff) >= 0.3:
+                    if diff > 0:
+                        clip_gain["B"] = -diff
+                    else:
+                        clip_gain["A"] = diff
+                    level["note"] = (f"La versión con el cambio sonaba {diff:+.1f} dB respecto a la original; el "
+                                     "reproductor baja la más fuerte para que suenen igual. Tu mezcla no se toca.")
+                elif level_match:
+                    level["note"] = f"Las dos versiones suenan igual de fuerte (diferencia {diff:+.1f} dB)."
+                else:
+                    level["note"] = f"Sin igualar: la versión con el cambio suena {diff:+.1f} dB respecto a la original."
+                clips = {"A": AB.wav_bytes(rec_a[0], rec_a[1]), "B": AB.wav_bytes(rec_b[0], rec_b[1])}
+            except Exception as e:
+                warnings.append(f"could not record the clips ({e}); switching live in Cubase instead")
+                mode = "live"
+                apply(params, "B")
+        if mode == "live" and level_match:
+            mch = match_channel if match_channel is not None else next((p_["channel"] for p_ in params if p_.get("channel")), None)
+            try:
+                if _flag(b, "transport.play"):
+                    _transport_stop(b)
+                start = _settled_transport(b).get("cursor")
+                lufs_a = _ab_measure(b, apply, params, "A", start, seconds, device)
+                lufs_b = _ab_measure(b, apply, params, "B", start, seconds, device)
+                if start is not None:
+                    b.request("time", locator="cursor", value=str(start))
+                if not (math.isfinite(lufs_a) and math.isfinite(lufs_b)):
+                    raise CubaseError("silence captured: put the cursor where the change is audible")
+                diff = round(lufs_b - lufs_a, 2)
+                level = {"lufs_A": round(lufs_a, 2), "lufs_B": round(lufs_b, 2), "B_minus_A_db": diff}
+                if abs(diff) < 0.3:
+                    level["note"] = f"A y B suenan igual de fuerte (diferencia {diff:+.1f} dB): no hace falta compensar."
+                elif mch is None:
+                    level["note"] = f"B suena {diff:+.1f} dB respecto a A, pero no sé qué fader usar para compensar (match_channel)."
+                else:
+                    _, cid, _ = R.resolve_object(b, mch, "mixconsole")
+                    ra = b.request("da_get", root="mixconsole", object_id=cid, tag=TAG_READ_AUTOMATION, timeout=5)
+                    fa = b.request("da_get", root="mixconsole", object_id=cid, tag=1025, timeout=5)
+                    cur_db = _num(fa.get("display"), fa.get("units"))
+                    if (ra.get("value") or 0) > 0.5:
+                        level["note"] = (f"B suena {diff:+.1f} dB respecto a A. El fader de '{mch}' está en lectura de "
+                                         "automatización y no se puede usar para compensar: compara sabiendo que B suena distinto.")
+                    elif cur_db is None or not math.isfinite(cur_db):
+                        level["note"] = f"B suena {diff:+.1f} dB respecto a A; el fader de '{mch}' no tiene un valor en dB utilizable."
+                    else:
+                        apply(params, "B")
+                        set_object_parameter_units.__wrapped__(cid, 1025, cur_db - diff, "dB", "mixconsole")
+                        fb = b.request("da_get", root="mixconsole", object_id=cid, tag=1025, timeout=5)
+                        params.append({"root": "mixconsole", "object_id": cid, "tag": 1025, "channel": str(mch),
+                                       "plugin": None, "parameter": "Volumen (igualación A/B)",
+                                       "label": f"{mch} / fader (igualación)",
+                                       "a": {"value": fa.get("value"), "display": f"{fa.get('display')} {fa.get('units') or ''}".strip()},
+                                       "b": {"value": fb.get("value"), "display": f"{fb.get('display')} {fb.get('units') or ''}".strip()}})
+                        level["compensated_with"] = f"fader de {mch}"
+                        level["note"] = (f"B sonaba {diff:+.1f} dB respecto a A; compensado con el fader de '{mch}' "
+                                         f"({fa.get('display')} -> {fb.get('display')} dB en B).")
+            except Exception as e:  # never leave the comparison half-built: B applied, explain what failed
+                warnings.append(f"level matching failed: {e}")
+                level = {"note": f"No se pudo igualar el volumen ({e}). Compara sabiendo que el volumen puede diferir."}
+        if mode == "live":
+            apply(params, "B")
+    sess = AB.ABSession(label or ", ".join(p_["label"] for p_ in params[:2]), params, apply, blind=blind,
+                        clips=clips or None, clip_gain_db=clip_gain)
+    sess.level = level
+    _ab["session"] = sess
+    panel = _ab_panel(b)
+    opened = False
+    if open_panel:
+        try:
+            import webbrowser
+            opened = bool(webbrowser.open(panel.url))
+        except Exception:
+            opened = False
+    how = ("Press Play in the panel (no Cubase needed) and switch with A / B / space: both recordings loop in sync."
+           if sess.mode == "audio" else "Play in Cubase and switch A/B in the panel (keys A, B, space).")
+    out = {"panel": panel.url, "panel_opened": opened, **sess.public(), "how": how + " Decide there, or ab_finish(keep)."}
+    if closed:
+        out["previous_comparison"] = closed
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+@tool
+def ab_switch(side: str) -> Dict[str, Any]:
+    """Switch the open A/B comparison to side 'A' or 'B' (or '1' / '2' in blind mode)."""
+    b = bridge()
+    s = _ab["session"]
+    if s is None:
+        raise ValueError("no open comparison (ab_prepare)")
+    s.switch(side)
+    return s.public()
+
+
+@tool
+def ab_status() -> Dict[str, Any]:
+    """State of the A/B comparison: which side is on, how many switches, the decision if taken in the panel
+    (then it is closed and recorded), the level matching and the panel URL."""
+    b = bridge()
+    closed = _ab_close_decided(b)
+    if closed:
+        return {"open": False, "decided": closed}
+    s = _ab["session"]
+    if s is None:
+        return {"open": False}
+    return {"open": True, "panel": _ab_panel(b).url, **s.public()}
+
+
+@tool
+def ab_finish(keep: Optional[str] = None) -> Dict[str, Any]:
+    """Close the A/B comparison keeping 'A' (as it was) or 'B' (the change). Keeping B records the change in the
+    journal (undo() reverts it); keeping A leaves everything as it was. Without keep, closes a comparison already
+    decided in the panel."""
+    b = bridge()
+    s = _ab["session"]
+    if s is None:
+        raise ValueError("no open comparison")
+    if keep is not None:
+        s.decide(keep)
+    elif not s.decision:
+        raise ValueError("not decided yet: ab_finish(keep='A' or 'B')")
+    return _ab_close_decided(b) or {}
 
 
 @tool
@@ -3149,6 +3482,7 @@ def measure_song_loudness(start_bar: float = 1.0, end_bar: Optional[float] = Non
     if seconds > max_seconds:
         raise ValueError(f"section is {seconds:.0f} s, longer than max_seconds={max_seconds:.0f}: "
                          f"raise max_seconds (long captures need memory) or measure it in parts")
+    solo_warn = _solo_warning(b)
     if _flag(b, "transport.play"):
         transport.__wrapped__("stop")
     _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
@@ -3193,6 +3527,8 @@ def measure_song_loudness(start_bar: float = 1.0, end_bar: Optional[float] = Non
         "loudness": loud, "dynamics": dyn, "stereo": A.stereo(audio), **timing.info(),
     }
     _audio_health(out, audio, sr, True)
+    if solo_warn:
+        out.setdefault("warnings", []).insert(0, solo_warn)
     tl = A.loudness_timeline(audio, sr, 3.0, max(1.0, timeline_every_s))
     out["timeline"] = [{"bar": round(timing.bar_at(p["t"]), 1), "t": p["t"], "short_term_lufs": p["lufs"]} for p in tl]
     integ, tp = loud["integrated_lufs"], loud["true_peak_dbtp"]

@@ -81,7 +81,7 @@ def test_name_resolution_survives_renumbering(mock_bridge):
 def test_ref_plugin_path(mock_bridge):
     r = call(S.get_object_parameters, "Vocal/Blue Cat Gain")
     assert r["resolved"] == {"channel": "Vocal", "plugin": "Blue Cat Gain", "slot": 1, "slot_object_id": 7,
-                             "root": "mixconsole", "object_id": 7}
+                             "channel_id": 9, "root": "mixconsole", "object_id": 7}
     assert [p["title"] for p in r["params"]] == ["Gain", "Bypass"]  # sorted by tag (4300 < 10004202)
     r = call(S.set_object_parameter_units, "Vocal/pro-q", 4204, -4, "dB")  # case-insensitive, substring
     assert r["method"] == "table" and r["resolved"]["plugin"] == "FabFilter Pro-Q 3"
