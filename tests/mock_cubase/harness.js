@@ -83,6 +83,9 @@ function makeDA() {
     // Cubase 16 slot parameters (Spanish UI): activate, effect type (its display is the plug-in name)
     4098: { t: 'Activ.', v: 0, disp: v => (v > 0.5 ? 'Activ.' : 'Desact.'), u: '' },
     4125: { t: 'Tipo de efecto', v: 0, u: '' },
+    // channel fader (simplified scale: 0.75 = 0 dB, 48 dB per unit) and read-automation switch
+    1025: { t: 'Volumen', v: 0.75, disp: v => ((v - 0.75) * 48).toFixed(2), u: 'dB', parse: s => parseFloat(s) / 48 + 0.75 },
+    4014: { t: 'Leer automatización', v: 0, disp: v => (v > 0.5 ? 'Activ.' : 'Desact.'), u: '' },
     4400: { t: 'Threshold', v: 0.7, disp: v => (-60 + 60 * v).toFixed(1), u: 'dB', parse: s => (parseFloat(s) + 60) / 60 },
   }
   const nodes = {
@@ -94,7 +97,7 @@ function makeDA() {
     6: { t: 'FabFilter Pro-Q 3', type: 'Plugin', kids: [], params: [10004202, 4203, 4204] },
     7: { t: 'Blue Cat Gain', type: 'Plugin', kids: [], params: [10004202, 4300] },
     8: { t: '', type: 'Plugin', kids: [], params: [] },
-    9: { t: 'Vocal', type: 'AudioChannel', kids: [5] },
+    9: { t: 'Vocal', type: 'AudioChannel', kids: [5], params: [1025, 4014] },
     // Cubase 16 layout: container -> Slot objects ('1', '2') -> the plug-in object as the slot's child
     20: { t: 'Bus 16', type: 'AudioChannel', kids: [21] },
     21: { t: 'Inserciones', type: 'Inserts', kids: [22, 24] },

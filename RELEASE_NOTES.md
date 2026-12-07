@@ -18,6 +18,18 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 * **`mix_snapshot` / `compare_mix_snapshots` / `list_mix_snapshots`**: foto de la mezcla (volumen, mute, solo, lectura de automatización y salida de todos los canales, más todos los parámetros de los plugins de los canales que elijas) y comparación con otra foto o con la mezcla actual, parámetro a parámetro. Sirve también para ver lo que se ha cambiado a mano.
 * `run_selftest` no deja rastro en el diario (restaura todo lo que toca).
 
+### Mute y solo: lo que realmente suena
+* Comprobado en Cubase 16: con un solo activo, Cubase marca como "Enmudecer" a todos los canales que quedan fuera del solo, igual que un mute de verdad, y enciende el solo de todos los grupos por encima de la pista en solo. `project_state_check` lo tiene en cuenta: si hay un solo, lo dice primero y lista lo único que suena, y no llama "mute" a lo que solo está silenciado por el solo.
+* Antes de grabar para un A/B, NeoCP comprueba que el canal que se va a cambiar suena; si no (un solo o un mute lo silencian), se para y explica por qué. `measure_song_loudness` y `listen_to_cubase` avisan si hay un solo activo, porque entonces la captura no es la mezcla completa.
+
+### Comparación A/B con volumen igualado
+* **`ab_prepare`**: prepara un A/B para decidir un cambio de oído. A = como está, B = con el cambio (uno o varios parámetros a la vez, en valor normalizado, texto del display o unidades reales).
+* **Modo audio (por defecto)**: graba el mismo pasaje (desde el cursor, 8 s) una vez con A y otra con B. El panel reproduce las dos grabaciones en bucle y sincronizadas: al cambiar se oye la otra versión **al instante y en el mismo punto**, sin esperar a Cubase. El volumen se iguala bajando la más fuerte en el propio reproductor; tu mezcla no se toca. Cubase se queda como estaba hasta que decides.
+* **Modo en vivo** (`mode="live"`): cambia los parámetros en Cubase mientras suena, para escuchas largas; el volumen se iguala con el fader del canal (si está en lectura de automatización, avisa y no lo toca).
+* **Panel en el navegador**: dos botones grandes (teclas A, B y espacio) y "Me quedo con A / con B". Lo sirve el propio servidor de NeoCP en `127.0.0.1` con una clave aleatoria en la dirección.
+* **Modo ciego** (`blind=True`): el panel muestra 1 y 2 en orden aleatorio (ni siquiera la dirección de cada grabación lo delata) y revela cuál era el cambio al decidir.
+* Alternar no se anota en el diario; la decisión sí: si te quedas con B, `undo()` lo revierte. `ab_switch`, `ab_status`, `ab_finish` para manejarlo desde la conversación.
+
 ## New in 1.4.0 (everything learned mixing two real Cubase 16 projects)
 
 ### Large projects: bulk reads, a request queue, stable references
@@ -48,7 +60,7 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 ### Reading state correctly (second round of feedback)
 * **Writes return a re-read, not the echo.** `set_object_parameter` / `set_object_parameter_units` re-read the parameter ~100 ms after writing and answer with that (`value_source`), plus `on` for mute / solo / read flags. Before, the value just written was reported back as if it were the state (a muted kick was measured as active).
 * **Title filters understand the Cubase language.** `get_object_parameters`, `get_param_all_channels` and `project_state_check` try the English, Spanish and German title of common controls together ("mute" also finds "Enmudecer"). When nothing matches, the answer says "0 matches, this is NOT off" and lists the object's real titles.
-* **`project_state_check`**: mute, solo, solo-defeat, read-automation and output of EVERY channel in a few requests, with the cascade: solo of a group lighting up its children, children silenced by a muted parent bus, channels routed straight to the main output. `review_project` now says it only sees the current bank of 32 tracks.
+* **`project_state_check`**: what can be heard, for EVERY channel in a few requests: mute, solo, read-automation and output, channels silenced by a muted bus above them, channels routed straight to the main output. `review_project` now says it only sees the current bank of 32 tracks.
 * `list_plugin_slots` returns the plug-in NAME of every slot. `list_tracks` waits for the page's names to settle (stale names from the previous page used to repeat) and reports `reached_page`. `find_host_objects` says whether the search was complete (`complete`, `stopped_by`) and accepts `max_nodes`.
 
 ### Verifying it on your Cubase
