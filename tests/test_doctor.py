@@ -118,3 +118,28 @@ def test_neocp_doctor_runs_the_report_instead_of_the_server(monkeypatch):
     except SystemExit as e:
         assert e.code == 0
     assert "served" not in called and called.get("rc") == 0
+
+
+def test_exe_with_and_without_dot_exe_is_the_same():
+    assert D._same_exe(r"C:\Users\x\.local\bin\neocp.EXE", r"C:\Users\x\.local\bin\neocp")
+    assert D._same_exe(r"C:\A\neocp.exe", r"c:\a\NEOCP.exe")
+    assert not D._same_exe(r"C:\A\neocp.exe", r"C:\B\neocp.exe")
+
+
+def test_other_server_warning_says_what_that_process_is():
+    procs = [_p(10, 1, r"C:\x\neocp.exe", "neocp.exe", started=1000.0), _p(11, 10, r"python -m neocp.server"),
+             _p(20, 5, r"C:\y\python.exe C:\y\neocp.exe", "python.exe", started=2000.0), _p(5, 1, "claude", "claude.exe")]
+    msg = next(r for r in D.check_processes(procs, own_pid=11) if r["id"] == "proc_neocp")
+    assert "PID 20" in msg["detail"] and "python.exe" in msg["detail"] and "claude.exe" in msg["detail"]
+
+
+def test_doctor_tool_connects_the_bridge_when_not_yet_used(monkeypatch):
+    class B:
+        connected = True
+        info = {"script_version": S.__version__, "slots": 3, "features": {"app": "Cubase", "app_version": "16"}}
+        def health(self, probe=False):
+            return {"total_timeouts": 0, "breaker_open": False}
+    S.set_bridge(None)
+    monkeypatch.setattr(S, "bridge", lambda connect=True: B())
+    r = json.loads(S.doctor())
+    assert any(x["id"] == "cubase" and x["status"] == "ok" for x in r["results"])
