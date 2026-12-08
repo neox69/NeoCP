@@ -37,7 +37,7 @@ READ_ONLY = frozenset({
     "get_object_parameters", "get_param_all_channels", "get_chain", "list_controls", "list_available_plugins",
     "list_plugin_slots", "search_plugins",
     # instantáneas y A/B (solo consultan)
-    "list_mix_snapshots", "compare_mix_snapshots", "ab_status",
+    "list_mix_snapshots", "compare_mix_snapshots", "ab_status", "session_summary",
     # análisis de archivos ya grabados y teoría musical (no tocan Cubase)
     "analyze_audio_file", "compare_to_reference", "show_spectrogram", "list_genre_profiles",
     "music_theory", "generate_chord_progression", "generate_bassline", "generate_arpeggio", "generate_melody",
@@ -52,7 +52,7 @@ WRITES = frozenset({
     "set_strip_module", "set_insert_state", "set_instrument_parameter", "instrument_parameter_bank",
     "set_quick_control", "set_object_parameter", "set_plugin_parameter", "load_plugin",
     "set_object_parameter_units", "send_destination", "control_room", "set_control", "export_midi_file",
-    "play_notes", "stop_notes", "record_notes_to_track", "create_song_sketch", "mix_snapshot", "ab_prepare",
+    "play_notes", "stop_notes", "record_notes_to_track", "create_song_sketch", "mix_snapshot", "restore_snapshot", "learn_parameter_scale", "ab_prepare",
     "ab_switch", "ab_finish", "set_automation_mode", "produce_song", "unfreeze_track", "load_instrument", "load_effect", "create_instrument_track",
     # escuchan con el proyecto sonando (solo, cursor, reproducir) o con varios modos
     "listen", "listen_to_cubase", "listen_to_channel", "listen_to_meters", "meter_window",

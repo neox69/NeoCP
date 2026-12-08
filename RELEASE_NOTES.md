@@ -9,7 +9,12 @@ Claude (or any MCP client) can now see, control and **listen to** Steinberg Cuba
 
 The installer needs no admin rights and no pre-installed Python. Full guide (Spanish): `docs/CONFIGURAR_CUBASE.md`, inside the ZIP.
 
-## Próxima versión (sin publicar)
+## New in 1.5.0 (probado en un Cubase 16 real con un proyecto de 251 canales)
+
+Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pistas están congeladas** y las descongela, **busca por qué va a tirones** la reproducción, **declara qué hace cada herramienta** para pedir menos permisos, **deshace** lo que escribe, compara A/B a ciegas, mide la consistencia de la voz, amplía sus unidades reales con perfiles propios y **ya no salta marcadores**. También **restaura una foto de la mezcla** (`restore_snapshot`, primero enseña qué cambiaría), **resume la sesión** (`session_summary`) y **aprende las unidades reales de un plugin nuevo** (`learn_parameter_scale`). 118 herramientas.
+
+**Al actualizar:** el script de Cubase cambia de versión (1.5.0). Ejecuta `neocp-install`, pulsa **Reload Scripts** en el MIDI Remote Manager de Cubase y reinicia Claude Desktop; `neocp doctor` te dirá si el script cargado no coincide.
+
 
 ### Comandos de Cubase: una sola ejecución
 * `transport next_marker` / `previous_marker` (y cualquier comando de Cubase) saltaban **a veces dos marcadores** en vez de uno. Comprobado en un proyecto real con 14 marcadores: tres pulsaciones cayeron en los compases 23, 31 y 47, saltándose el 7 y el 39. Los comandos se mandaban por NRPN, que llega en dos tramos (0 → 0,99 → 1), y Cubase podía ejecutarlos con los dos. Ahora todos los comandos van por la petición `cmd` del script, que los activa una sola vez.
@@ -136,7 +141,7 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 * **Automation writing** (`write_automation`): ramps, fades, LFO, sidechain-style ducking, swells, trance gates and breakpoints on volume, pan, mute, sends, quick controls, instrument parameters or any plug-in parameter. It is performed in real time with Auto-Latch and the track is left in Read mode.
 * **Instruments and effects by name** (Cubase 15+): `load_instrument`, `load_effect`, `create_instrument_track`, `search_plugins`, `list_plugin_slots`.
 
-## What's inside (87 tools)
+## What's inside (118 tools)
 * Live, two-way control through a MIDI Remote script: transport, tempo, locators, a 32-channel mixer with real dB values, sends, EQ, pre-filter, strip modules, inserts, instrument, quick controls and Control Room.
 * All 1454 Cubase key commands, with search.
 * DirectAccess (Cubase 13.0.50+): read and set any plug-in parameter by name. Load plug-ins on Cubase 15+.
