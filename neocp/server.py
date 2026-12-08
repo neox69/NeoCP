@@ -3292,16 +3292,11 @@ def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] =
             "silent": [r["name"] for r in rows if not r["has_signal"]]}
 
 
-@tool
-def listen_to_channel(channel: Union[int, str], seconds: float = 10.0, start_bar: Optional[float] = None,
-                      device: Optional[str] = None, analyses: Optional[List[str]] = None,
-                      target_lufs: float = -14.0, beats_per_bar: int = 4) -> Dict[str, Any]:
-    """Listen to ONE channel or bus (name like 'G- VEU PRINCIPAL', or id): puts it in solo, plays, records the
-    output and analyses it, then restores solo and stops. The capture is of the main output (solo is how Cubase
-    isolates a channel), so everything else is muted while it runs. Refuses to run when other channels are
-    already soloed, because that would mix them in and the solo state could not be restored faithfully."""
+def _record_solo_channel(b: CubaseBridge, channel: Union[int, str], seconds: float, start_bar: Optional[float],
+                         device: Optional[str], beats_per_bar: int) -> Tuple[Any, int, Dict[str, Any]]:
+    """Solo `channel`, play `seconds` and record the main output; solo is restored and the transport stopped.
+    Returns (audio, sample_rate, info). Refuses when other channels are already soloed."""
     from . import capture
-    b = bridge()
     root, oid, info = R.resolve_object(b, channel, "mixconsole")
     ch_name = (info or {}).get("channel") or str(channel)
     solos = b.request("da_channels", root="mixconsole", tags=[1028], limit=400, timeout=20)
@@ -3331,11 +3326,135 @@ def listen_to_channel(channel: Union[int, str], seconds: float = 10.0, start_bar
         if not mine:  # restore: it was not soloed before
             b.request("da_set", root="mixconsole", object_id=oid, tag=1028, value=0.0)
     audio = audio[int(max(0.0, t_play - t_rec - 0.05) * sr):]
+    return audio, sr, {"channel": ch_name, "channel_id": (info or {}).get("channel_id", oid),
+                       "device": rec.device_name}
+
+
+@tool
+def listen_to_channel(channel: Union[int, str], seconds: float = 10.0, start_bar: Optional[float] = None,
+                      device: Optional[str] = None, analyses: Optional[List[str]] = None,
+                      target_lufs: float = -14.0, beats_per_bar: int = 4) -> Dict[str, Any]:
+    """Listen to ONE channel or bus (name like 'G- VEU PRINCIPAL', or id): puts it in solo, plays, records the
+    output and analyses it, then restores solo and stops. The capture is of the main output (solo is how Cubase
+    isolates a channel), so everything else is muted while it runs. Refuses to run when other channels are
+    already soloed, because that would mix them in and the solo state could not be restored faithfully."""
+    b = bridge()
+    audio, sr, cinfo = _record_solo_channel(b, channel, seconds, start_bar, device, beats_per_bar)
     bpm = b.transport.get("tempo")
-    rep = _finish_analysis(audio, sr, f"channel '{ch_name}' via '{rec.device_name}'", analyses, target_lufs, bpm,
-                           start_bar, playing=True)
-    rep["soloed_channel"] = ch_name
+    rep = _finish_analysis(audio, sr, f"channel '{cinfo['channel']}' via '{cinfo['device']}'", analyses, target_lufs,
+                           bpm, start_bar, playing=True)
+    rep["soloed_channel"] = cinfo["channel"]
     return rep
+
+
+@tool
+def analyze_vocal_consistency(channel: Optional[Union[int, str]] = None, path: Optional[str] = None,
+                              start_bar: Optional[float] = None, bars: Optional[float] = None,
+                              seconds: Optional[float] = None,
+                              sections: Optional[List[Dict[str, Any]]] = None, reference: str = "section",
+                              level_tolerance_db: float = 1.0, proximity_tolerance_db: float = 3.0,
+                              sibilance_tolerance_db: float = 3.0, max_gain_db: float = 3.0,
+                              max_phrase_s: float = 4.0, beats_per_bar: int = 4, bpm: Optional[float] = None,
+                              base_db: Optional[float] = None, device: Optional[str] = None) -> Dict[str, Any]:
+    """Consistency of a vocal, phrase by phrase. Measures; it does not assume what is wrong.
+
+    Audio from ONE of: `channel` (name or id: soloed and recorded live like listen_to_channel, from `start_bar`
+    for `bars` or `seconds`, at most 100 s per call: do long passages in parts) or `path` (a bounce of the vocal;
+    `start_bar` says which bar the file starts at so phrases get bar numbers).
+    Per phrase: loudness (LUFS), peak, crest, low-mid vs mid balance (150-400 Hz vs 1-3 kHz, "proximity"),
+    sibilance (5-10 kHz vs 200 Hz-4 kHz, average and bursts). Each phrase is compared with the median of the phrases
+    of its own section (`sections` = [{"name": "ESTROFA", "start_bar": 47, "end_bar": 51}, ...]; with
+    reference="global" or without sections, with the median of the whole take). Sections with a single phrase are not
+    compared. Voices without pauses are split every `max_phrase_s` seconds at the quietest point.
+    Returns the report, text suggestions for what volume cannot fix (low-mids, sibilance) and a gain PROPOSAL
+    (points for write_automation, clamped to +-max_gain_db, base level = the channel fader unless `base_db`).
+    Nothing is written to Cubase: apply the proposal with write_automation after the user accepts it."""
+    from . import audio as A
+    from . import vocal as VO
+    if (channel is None) == (path is None):
+        raise ValueError("give exactly one of channel or path")
+    b = None
+    try:
+        b = bridge()
+    except Exception:
+        b = None
+    cinfo: Dict[str, Any] = {}
+    timing: Optional[_Timing] = None
+    if channel is not None:
+        if b is None:
+            raise CubaseError("Cubase is not connected: use path= to analyse a bounce")
+        if start_bar is None:
+            raise ValueError("start_bar is needed to record a channel")
+        if (bars is None) == (seconds is None):
+            raise ValueError("give exactly one of bars or seconds")
+        if bars is not None:
+            timing = _Timing(b, start_bar, start_bar + float(bars), beats_per_bar)
+            secs = timing.seconds
+        else:
+            secs = float(seconds)
+        if secs > 100.0:
+            raise ValueError(f"{secs:.0f} s is too long for one call (max 100 s): do it in parts, by section")
+        audio, sr, cinfo = _record_solo_channel(b, channel, secs, start_bar, device, beats_per_bar)
+        source = f"channel '{cinfo['channel']}' via '{cinfo['device']}'"
+        if audio.shape[0] < sr * 0.5 or float(abs(audio).max(initial=0)) < 1e-5:
+            return {"source": source, "error": "silence captured: check that Cubase plays, that the channel has "
+                                               "sound in these bars and the listening input (Voicemeeter)"}
+        wav = _export_dir() / f"vocal_{time.strftime('%Y%m%d_%H%M%S')}.wav"
+        try:
+            A.save_wav(str(wav), audio, sr)
+            cinfo["saved_wav"] = str(wav)
+        except Exception as e:
+            cinfo["saved_wav"] = f"not saved: {e}"
+    else:
+        audio, sr = A.load_file(str(path))
+        source = f"file '{path}'"
+    dur = audio.shape[0] / sr
+    bar_at = None
+    notes: List[str] = []
+    if start_bar is not None:
+        if timing is None and b is not None:
+            try:
+                timing = _Timing(b, start_bar, start_bar + dur + 2.0, beats_per_bar)
+            except Exception as e:
+                notes.append(f"tempo map unavailable ({e})")
+        if timing is not None:
+            bar_at = timing.bar_at
+            notes += [timing.note] if timing.note else []
+        elif bpm:
+            bar_at = lambda t: start_bar + t / (beats_per_bar * 60.0 / float(bpm))  # noqa: E731
+            notes.append(f"constant tempo of {float(bpm):g} BPM")
+        else:
+            notes.append("no tempo available (Cubase not connected and no bpm): phrases are given in seconds only")
+    rep = VO.analyze(audio, sr, bar_at=bar_at, sections=sections, reference=reference,
+                     level_tol_db=level_tolerance_db, proximity_tol_db=proximity_tolerance_db,
+                     sibilance_tol_db=sibilance_tolerance_db,
+                     phrases=VO.segment_phrases(audio, sr, max_phrase_s=max_phrase_s))
+    base = base_db
+    base_note = None
+    if base is None:
+        base = 0.0
+        if channel is not None and b is not None:
+            try:
+                fa = b.request("da_get", root="mixconsole", object_id=cinfo["channel_id"], tag=1025, timeout=5)
+                cur = _num(fa.get("display"), fa.get("units"))
+                if cur is not None and math.isfinite(cur):
+                    base = cur
+                else:
+                    base_note = "could not read the fader in dB: points assume 0 dB"
+            except Exception as e:
+                base_note = f"could not read the fader ({e}): points assume 0 dB"
+        else:
+            base_note = "no channel fader to read: points assume base_db=0 (pass base_db)"
+    prop = VO.propose_gain(rep, max_gain_db=max_gain_db, bar_at=bar_at, base_db=base)
+    out = {"source": source, "duration_s": round(dur, 2), **rep, "suggestions": VO.suggestions(rep),
+           "gain_proposal": prop}
+    if cinfo.get("saved_wav"):
+        out["saved_wav"] = cinfo["saved_wav"]
+    if base_note:
+        notes.append(base_note)
+    if notes:
+        out["notes"] = list(out.get("notes", [])) + notes
+    return out
 
 
 @tool

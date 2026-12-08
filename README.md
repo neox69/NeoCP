@@ -36,7 +36,7 @@ Este proyecto parte del análisis de los servidores existentes: [hedidjs/cubase-
 | Mezcla en bucle cerrado | ✗ | ✗ | **✓ escucha → ajusta faders/EQ → vuelve a escuchar** |
 | Automatización (curvas, fades, LFO, sidechain, trance gate) | ✗ | ✗ | **✓ volumen, pan, envíos, quick controls, cualquier parámetro de plug-in** |
 | Cargar instrumento o efecto por nombre | ✗ | ✓ | **✓ "pon un Retrologue", "añade una reverb" (Cubase 15)** |
-| Herramientas MCP | 13 | ~20 | **109, más recursos y prompts** |
+| Herramientas MCP | 13 | ~20 | **110, más recursos y prompts** |
 | Tests | ✗ | parciales | **Extremo a extremo: el script real corre en un simulador de Cubase** |
 
 ## Arquitectura
@@ -145,7 +145,7 @@ claude mcp add neocp -- neocp
 
 Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
-## Herramientas (109)
+## Herramientas (110)
 
 **Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`
 
@@ -163,7 +163,7 @@ Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
 **Música**: `music_theory`, `generate_chord_progression`, `generate_drum_pattern`, `generate_bassline`, `generate_arpeggio`, `generate_melody`, `transform_notes`, `export_midi_file`, `play_notes`, `stop_notes`, `record_notes_to_track`, `create_song_sketch`
 
-**Escuchar**: `listen_to_cubase`, `measure_song_loudness` (toda la canción), `activity_map` (en qué compases suena cada pista), `listen_to_channel`, `meter_window` (pico retenido por canal), `system_load`, `performance_probe`, `get_tempo_map` (compases con cambios de tempo), `project_state_check` (mute/solo/salida de todo el proyecto), `journal_history` y `undo` (diario de cambios y deshacer), `mix_snapshot` y `compare_mix_snapshots` (fotos de la mezcla), `ab_prepare` (comparación A/B con volumen igualado y panel en el navegador), `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
+**Escuchar**: `listen_to_cubase`, `measure_song_loudness` (toda la canción), `activity_map` (en qué compases suena cada pista), `listen_to_channel`, `meter_window` (pico retenido por canal), `system_load`, `performance_probe`, `get_tempo_map` (compases con cambios de tempo), `project_state_check` (mute/solo/salida de todo el proyecto), `journal_history` y `undo` (diario de cambios y deshacer), `mix_snapshot` y `compare_mix_snapshots` (fotos de la mezcla), `ab_prepare` (comparación A/B con volumen igualado y panel en el navegador), `analyze_vocal_consistency` (consistencia de una voz frase a frase y propuesta de volumen), `listen_to_meters`, `listen`, `list_audio_inputs`, `analyze_audio_file`, `compare_to_reference`, `transcribe_audio`
 
 **Ver y mezclar en bucle cerrado**: `show_spectrogram` (devuelve una imagen), `analyze_song_structure` (puede insertar marcadores), `gain_stage_tracks`, `fix_resonances` (detecta una resonancia, la recorta con la EQ y vuelve a escuchar), `match_loudness` (lleva el máster a -14 LUFS u otro objetivo) y `auto_mix_pass` (hace el ciclo completo e informa del antes y el después)
 

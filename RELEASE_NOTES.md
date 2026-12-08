@@ -29,6 +29,15 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 * **Panel en el navegador**: dos botones grandes (teclas A, B y espacio) y "Me quedo con A / con B". Lo sirve el propio servidor de NeoCP en `127.0.0.1` con una clave aleatoria en la dirección.
 * **Modo ciego** (`blind=True`): el panel muestra 1 y 2 en orden aleatorio (ni siquiera la dirección de cada grabación lo delata) y revela cuál era el cambio al decidir.
 * Alternar no se anota en el diario; la decisión sí: si te quedas con B, `undo()` lo revierte. `ab_switch`, `ab_status`, `ab_finish` para manejarlo desde la conversación.
+* El panel avisa a NeoCP mientras está sonando y `ab_prepare` se niega a grabar hasta que se pare: el bucle sale por el mismo dispositivo que se graba, y si no se mezclaba con la grabación de Cubase (se oían varios momentos de la canción solapados). Reproducir ya no puede montar dos bucles a la vez y el audio se corta al cerrar la pestaña.
+
+### Consistencia vocal
+* **`analyze_vocal_consistency`**: mide una voz frase a frase y la compara consigo misma. El audio sale de un canal (se pone en solo y se graba, hasta 100 s por llamada) o de un archivo (un bounce de la voz).
+* Por frase mide el volumen (LUFS), el pico y la dinámica, el equilibrio graves-medios frente a medios (150-400 Hz frente a 1-3 kHz) y la sibilancia (5-10 kHz frente a 200 Hz-4 kHz, media y ráfagas). No da nada por supuesto: son medidas, y las señales (`nivel_alto`, `nivel_bajo`, `graves_medios_altos`, `graves_medios_bajos`, `sibilancia_alta`) salen de comparar cada frase con la mediana de las frases de su misma sección.
+* Las secciones se pasan como `[{"name": "ESTROFA", "start_bar": 47, "end_bar": 51}, ...]`. Una sección con una sola frase no se compara con nadie. Una voz sin pausas se parte cada `max_phrase_s` segundos por el punto más flojo.
+* Cada sección informa del **rango** entre su frase más baja y su más alta (nivel, graves-medios, sibilancia) y avisa cuando supera la tolerancia. Hace falta porque con pocas frases la mediana queda a medio camino de todas y ninguna se marca sola, aunque entre ellas haya varios dB de diferencia.
+* Devuelve sugerencias de texto para lo que el volumen no arregla (graves-medios, sibilancia) y una **propuesta** de volumen: puntos listos para `write_automation`, limitados a ±`max_gain_db` (3 dB por defecto). No escribe nada en Cubase.
+* La lógica está en `neocp/vocal.py`, sin depender de Cubase; los tests usan voces sintéticas.
 
 ## New in 1.4.0 (everything learned mixing two real Cubase 16 projects)
 
