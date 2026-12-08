@@ -11,6 +11,12 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## Próxima versión (sin publicar)
 
+### Perfiles de plugins en JSON
+* Las escalas de plugins (dB, Hz, ms, %) ya no están escritas en el código: viven en `neocp/data/plugin_profiles.json` (Pro-Q 3, Pro-L 2, Pro-C 2, Blue Cat's Gain, con exactamente las mismas escalas de antes).
+* **Plugins propios**: archivos `.json` en `Documents/NeoCP/profiles` (o `NEOCP_PROFILES`), con escalas `linear` o `log` y, si hace falta, bandas por tag. Se miran antes que los de serie y se recargan sin reiniciar.
+* **`plugin_profiles`** lista los perfiles cargados y los archivos con errores; un perfil roto se salta y se avisa, nunca rompe NeoCP. `neocp doctor` también lo comprueba.
+* Como siempre, cada resultado se verifica contra el display de Cubase: un perfil equivocado no puede escribir un valor erróneo sin que se note.
+
 ### Rendimiento: `diagnose_performance` (fase 1, solo lectura)
 * Reparte la CPU de Cubase **por hebra** durante unos segundos (con `play=True` arranca la reproducción y la para al terminar). Una sola hebra cerca del 100 % de un núcleo es un camino serie (una pista, un grupo o la cadena del master) y causa cortes aunque la CPU total parezca baja.
 * Lista los plugins de todas las pistas no congeladas y ordena las pistas por un peso **estimado** (instrumentos, reverbs de convolución, afinación, limitadores y multibandas pesan más; las pistas congeladas no cuentan). El peso solo ordena candidatos: la medida real es la CPU por hebra. En proyectos grandes se pagina con `offset`.
