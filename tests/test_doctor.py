@@ -171,3 +171,11 @@ def test_a_server_from_another_parent_is_still_a_warning():
              _p(60, 6, r"C:\x\neocp.exe", "neocp.exe")]
     res = D.check_processes(procs, own_pid=45)
     assert next(r for r in res if r["id"] == "proc_neocp")["status"] == D.WARN
+
+
+def test_storage_check_counts_snapshots(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEOCP_EXPORT_DIR", str(tmp_path))
+    (tmp_path / "snapshots").mkdir()
+    (tmp_path / "snapshots" / "a.json").write_text("{}", encoding="utf-8")
+    r = D.check_storage()
+    assert r[0]["status"] == D.OK and "1 fotos" in r[0]["detail"]

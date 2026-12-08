@@ -3208,6 +3208,201 @@ def compare_mix_snapshots(a: str, b: Optional[str] = None, limit: int = 200) -> 
             "channels_removed": removed, "truncated": total > 2 * limit}
 
 
+# ---------------------------------------------------------------- restore a mix snapshot
+_RESTORE_CHANNEL_TAGS = (1025, 1027, 1028, 4014)  # volume, mute, solo, read automation (not routing, not meters)
+_RESTORE_SKIP_PLUGIN_TAGS = (4011, 4012, TAG_FREEZE)  # clip, peak, freeze: not settings
+
+
+def _restore_plan(sa: Dict[str, Any], sb: Dict[str, Any], only: Optional[List[str]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """What must be written to bring the mix `sb` (now) back to the snapshot `sa`."""
+    want = [o.lower() for o in (only or [])]
+    plan: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    def add(entry: Dict[str, Any], pa: Dict[str, Any], pb: Dict[str, Any]) -> None:
+        va, vb = pa.get("value"), pb.get("value")
+        if va is None or vb is None or abs(float(va) - float(vb)) <= 1e-4:
+            return
+        plan.append({**entry, "parameter": pa.get("title") or pb.get("title"), "now": pb.get("display"),
+                     "restore_to": pa.get("display"), "value": float(va)})
+
+    for key, ca in sa.get("channels", {}).items():
+        cb = sb.get("channels", {}).get(key)
+        if cb is None:
+            notes.append(f"channel '{ca.get('name')}' no longer exists: skipped")
+            continue
+        if want and not any(w in str(ca.get("name")).lower() for w in want):
+            continue
+        for tag, pa in ca.get("params", {}).items():
+            if str(tag).isdigit() and int(tag) in _RESTORE_CHANNEL_TAGS and tag in cb.get("params", {}):
+                add({"root": "mixconsole", "object_id": cb["id"], "tag": int(tag), "channel": cb.get("name"),
+                     "plugin": None}, pa, cb["params"][tag])
+    for key, pa in sa.get("plugins", {}).items():
+        pb = sb.get("plugins", {}).get(key)
+        if pb is None:
+            notes.append(f"'{pa.get('plugin')}' on '{pa.get('channel')}' is no longer in slot {pa.get('slot')}: skipped")
+            continue
+        if want and not any(w in str(pa.get("channel")).lower() for w in want):
+            continue
+        for tag, qa in pa.get("params", {}).items():
+            if str(tag).isdigit() and int(tag) not in _RESTORE_SKIP_PLUGIN_TAGS and tag in pb.get("params", {}):
+                add({"root": "mixconsole", "object_id": pb["object_id"], "tag": int(tag), "channel": pa.get("channel"),
+                     "plugin": pa.get("plugin")}, qa, pb["params"][tag])
+    return plan, notes
+
+
+@tool
+def restore_snapshot(name: str, apply: bool = False, only: Optional[List[str]] = None, limit: int = 100) -> Dict[str, Any]:
+    """Put the mix back as it was in a snapshot saved with mix_snapshot. By default (apply=False) it only SHOWS
+    what would change ('now -> restore_to'); apply=True writes it. Restores channel volume, mute, solo and read
+    automation, and every parameter of the plug-ins that snapshot covered (chains_for). It does not touch routing,
+    freeze state or tracks that no longer exist, and says which it skipped. only = channel-name substrings to
+    limit it. Each write goes to the change journal, so undo() reverts the whole restore."""
+    f = _snapshot_dir() / f"{re.sub(r'[^\w\-]+', '_', name).strip('_')}.json"
+    if not f.exists():
+        raise ValueError(f"snapshot '{name}' not found (list_mix_snapshots)")
+    sa = json.loads(f.read_text(encoding="utf-8"))
+    b = bridge()
+    sb = _take_snapshot(b, sa.get("chains_for"), 600)
+    plan, notes = _restore_plan(sa, sb, only)
+    view = [{k: v for k, v in p_.items() if k not in ("root", "object_id", "value")} for p_ in plan]
+    if not apply:
+        return {"snapshot": name, "applied": False, "to_change": len(plan), "changes": view[:limit],
+                "skipped": notes, "note": "nothing written; call again with apply=True to restore"}
+    failed: List[str] = []
+    done = 0
+    j = b.journal
+    for p_ in plan:
+        if j is not None:
+            j.set_context(channel=p_.get("channel"), plugin=p_.get("plugin"))
+        try:
+            b.request("da_set", root=p_["root"], object_id=p_["object_id"], tag=p_["tag"], value=p_["value"])
+            done += 1
+        except CubaseError as e:
+            failed.append(f"{p_.get('channel')} / {p_.get('plugin') or 'channel'} / {p_.get('parameter')}: {e}")
+    return {"snapshot": name, "applied": True, "restored": done, "failed": failed, "skipped": notes,
+            "changes": view[:limit], "note": "undo() reverts this restore"}
+
+
+# ---------------------------------------------------------------- session summary
+@tool
+def session_summary() -> Dict[str, Any]:
+    """One look at where the session stands: link and versions, tempo and cursor, how many tracks are frozen,
+    the last things NeoCP changed (journal), the saved snapshots and the A/B comparison in progress. Reading only;
+    run it at the start of a conversation to pick up where the last one left off."""
+    b = bridge()
+    tr = b.transport
+    out: Dict[str, Any] = {"server_version": __version__, "script_version": (b.info or {}).get("script_version"),
+                           "tempo_bpm": tr.get("tempo"), "cursor": tr.get("cursor"),
+                           "left_locator": tr.get("left"), "right_locator": tr.get("right"),
+                           "selected_track": b.channel_title("sel")}
+    try:
+        frozen, checked = _frozen_channels(b)
+        out["frozen"] = {"count": len(frozen), "of": checked, "names": [f["name"] for f in frozen][:15]}
+    except CubaseError as e:
+        out["frozen"] = {"error": str(e)}
+    j = b.journal
+    steps = j.steps(include_undone=False) if j is not None else []
+    out["journal"] = {"steps": len(steps), "latest": [_step_view(st, detail=2) for st in steps[:3]]}
+    snaps = sorted(_snapshot_dir().glob("*.json"), key=lambda p_: p_.stat().st_mtime, reverse=True)
+    out["snapshots"] = [p_.stem for p_ in snaps[:5]]
+    out["ab_in_progress"] = _ab["session"] is not None
+    return out
+
+
+# ---------------------------------------------------------------- learn the real units of a parameter
+def _first_number(text: Any) -> Optional[float]:
+    """First number of a display string; 'k' (2.5 kHz) multiplies by 1000."""
+    m = re.search(r"(-?\d+(?:[.,]\d+)?)\s*(k)?", str(text or ""), re.I)
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", "."))
+    return v * 1000 if m.group(2) else v
+
+
+def _fit_scale(points: List[Tuple[float, float]], unit: str) -> Dict[str, Any]:
+    """Linear or logarithmic scale from (normalized, real) pairs measured at 0, 0.5 and 1."""
+    pts = sorted(points)
+    (x0, y0), (xm, ym), (x1, y1) = pts[0], pts[len(pts) // 2], pts[-1]
+    if y1 == y0:
+        raise ValueError("the parameter did not change its display between 0 and 1: it has no scale to learn")
+    lin_mid = y0 + (y1 - y0) * (xm - x0) / (x1 - x0)
+    cand = {"linear": abs(ym - lin_mid)}
+    if y0 > 0 and y1 > 0 and ym > 0:
+        import math
+        cand["log"] = abs(math.log(ym) - (math.log(y0) + (math.log(y1) - math.log(y0)) * (xm - x0) / (x1 - x0)))
+        cand["linear"] = abs(ym - lin_mid) / max(abs(y1 - y0), 1e-9)
+    kind = min(cand, key=cand.get)
+    if kind == "log":
+        import math
+        return {"type": "log", "unit": unit, "lo": y0, "decades": round(math.log10(y1 / y0), 4)}
+    return {"type": "linear", "unit": unit, "lo": y0, "hi": y1}
+
+
+@tool
+def learn_parameter_scale(object_id: Union[int, str], tag: int, unit: str, name: Optional[str] = None,
+                          save: bool = True, root: str = "mixconsole") -> Dict[str, Any]:
+    """Teach NeoCP the real units of a plug-in parameter that has no built-in profile: it sets the parameter to
+    0, 0.5 and 1, reads what Cubase DISPLAYS at each, decides if the scale is linear or logarithmic and (save=True)
+    writes a user profile in the profiles folder, so set_object_parameter_units works for that plug-in from then on
+    (plugin_profiles(reload=True) loads it). unit: db | hz | ms | pct. The parameter is put back exactly as it was
+    and nothing of this goes to the journal. Run it with the plug-in not in use: it moves the parameter briefly.
+    object_id: the plug-in's object id or a name ('Lead Vocal/Pro-Q 3')."""
+    from . import scales as SC
+    if unit not in SC.PROFILE_UNITS:
+        raise ValueError(f"unit must be one of {', '.join(SC.PROFILE_UNITS)}")
+    b = bridge()
+    root, oid, info = R.resolve_object(b, object_id, root)
+    j = b.journal
+    quiet = j.suspended() if j is not None else contextlib.nullcontext()
+    original = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=5)
+    pts: List[Tuple[float, float]] = []
+    seen: List[Dict[str, Any]] = []
+    with quiet:
+        try:
+            for x in (0.0, 0.5, 1.0):
+                b.request("da_set", root=root, object_id=oid, tag=tag, value=x)
+                time.sleep(0.1)
+                r = b.request("da_get", root=root, object_id=oid, tag=tag, timeout=5)
+                y = _first_number(r.get("display"))
+                seen.append({"value": x, "display": f"{r.get('display')} {r.get('units') or ''}".strip()})
+                if y is not None:
+                    pts.append((x, y))
+        finally:
+            if original.get("value") is not None:
+                b.request("da_set", root=root, object_id=oid, tag=tag, value=float(original["value"]))
+    if len(pts) < 3:
+        return {"learned": False, "seen": seen, "note": "the display has no number at 0, 0.5 and 1: cannot learn a scale"}
+    scale = _fit_scale(pts, unit)
+    title, plugin = None, (info or {}).get("plugin")
+    try:
+        for p_ in b.request("da_params", root=root, object_id=oid, limit=600, timeout=20).get("params", []):
+            if p_.get("tag") == tag:
+                title = p_.get("title")
+    except CubaseError:
+        pass
+    res: Dict[str, Any] = {"learned": True, "seen": seen, "scale": scale, "parameter": title, "plugin": plugin,
+                           "restored_to": original.get("display")}
+    if save:
+        if not (title and plugin):
+            res["saved"] = False
+            res["note"] = "learned, but the plug-in or parameter name is unknown (give object_id as 'Channel/Plug-in')"
+            return res
+        pid = re.sub(r"[^\w]+", "_", f"{plugin}_{title}").strip("_").lower()
+        scale["name"] = name or f"{title} ({unit})"
+        d = SC.profiles_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"learned_{pid}.json"
+        f.write_text(json.dumps({"schema": 1, "profiles": [{"id": pid, "name": f"{plugin} (aprendido)",
+                                                              "plugin": re.escape(str(plugin)),
+                                                              "params": [{"title": f"^{re.escape(str(title))}$",
+                                                                          "scale": scale}]}]},
+                                ensure_ascii=False, indent=1), encoding="utf-8")
+        SC.load_profiles(reload=True)
+        res["saved"] = str(f)
+    return res
+
+
 # ============================================================ A/B comparison with matched loudness
 
 _ab: Dict[str, Any] = {"session": None, "panel": None}

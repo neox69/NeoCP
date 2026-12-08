@@ -333,6 +333,24 @@ def check_export_dir() -> List[Dict[str, Any]]:
         return [_r("export_dir", FAIL, f"no se puede escribir en {d} ({e})", "define NEOCP_EXPORT_DIR con otra carpeta")]
 
 
+def check_storage() -> List[Dict[str, Any]]:
+    """Fotos de la mezcla y diario de cambios: carpeta escribible y cuánto ocupan."""
+    base = Path(os.environ.get("NEOCP_EXPORT_DIR", Path.home() / "Documents" / "NeoCP"))
+    out: List[Dict[str, Any]] = []
+    snaps = base / "snapshots"
+    try:
+        files = list(snaps.glob("*.json")) if snaps.is_dir() else []
+        mb = sum(f.stat().st_size for f in files) / 1e6
+        if mb > 200:
+            out.append(_r("snapshots", WARN, f"{len(files)} fotos de la mezcla ocupan {mb:.0f} MB en {snaps}",
+                          "borra las que ya no uses (list_mix_snapshots las enumera)"))
+        else:
+            out.append(_r("snapshots", OK, f"{len(files)} fotos de la mezcla guardadas ({mb:.1f} MB)"))
+    except OSError as e:
+        out.append(_r("snapshots", WARN, f"no se puede leer {snaps} ({e})"))
+    return out
+
+
 # ------------------------------------------------------------------ estado vivo (solo dentro del servidor)
 def check_live(info: Optional[Dict[str, Any]], health: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not info:
@@ -370,6 +388,7 @@ def run(info: Optional[Dict[str, Any]] = None, health: Optional[Dict[str, Any]] 
     res += _safe(check_audio, "audio")
     res += _safe(check_export_dir, "export_dir")
     res += _safe(check_profiles, "profiles")
+    res += _safe(check_storage, "storage")
     if live:
         res += _safe(lambda: check_live(info, health), "cubase")
     counts = {s: sum(1 for r in res if r["status"] == s) for s in (FAIL, WARN, OK, INFO)}

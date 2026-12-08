@@ -89,7 +89,8 @@ def args_for(name, wav):
         "listen_to_channel": {"channel": "Compressor", "seconds": 0.2}, "system_load": {"sample_s": 0.2},
         "performance_probe": {}, "project_state_check": {}, "list_plugin_slots": {"track": 0},
         "journal_history": {}, "undo": {}, "mix_snapshot": {"name": "all_tools"}, "list_mix_snapshots": {},
-        "compare_mix_snapshots": {"a": "all_tools"},
+        "compare_mix_snapshots": {"a": "all_tools"}, "restore_snapshot": {"name": "all_tools"},
+        "session_summary": {}, "learn_parameter_scale": {"object_id": 7, "tag": 4300, "unit": "db", "save": False},
         "ab_prepare": {"changes": [{"object": 7, "tag": 4300, "value": 0.6}], "level_match": False, "open_panel": False},
         "ab_switch": {"side": "A"}, "ab_finish": {"keep": "A"}, "ab_status": {},
         "analyze_vocal_consistency": {"channel": "Compressor", "start_bar": 1, "seconds": 0.2},
@@ -101,7 +102,7 @@ def args_for(name, wav):
 
 # tools that legitimately report {"error": ...} with the mock / without real audio hardware
 EXPECTED_ERRORS = {"control_room", "list_audio_inputs", "listen", "create_instrument_track", "listen_to_channel",
-                   "compare_mix_snapshots", "ab_switch", "ab_finish", "analyze_vocal_consistency"}  # depends on the order in which mix_snapshot ran
+                   "compare_mix_snapshots", "restore_snapshot", "ab_switch", "ab_finish", "analyze_vocal_consistency"}  # depends on the order in which mix_snapshot ran
 
 
 def _content_text(res):
