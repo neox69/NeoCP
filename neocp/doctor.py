@@ -121,11 +121,19 @@ def neocp_entries(cfg: Path) -> List[Dict[str, Any]]:
     return out
 
 
+def _norm_exe(x: str) -> str:
+    x = str(x).strip().strip('"').replace("\\", "/").lower()
+    return x[:-4] if x.endswith(".exe") else x
+
+
 def _same_exe(a: str, b: str) -> bool:
+    """Misma ejecutable aunque uno lleve .exe y el otro no (sys.argv[0] en Windows) o difiera en mayúsculas."""
+    if _norm_exe(a) == _norm_exe(b):
+        return True
     try:
-        return Path(a).resolve() == Path(b).resolve()
+        return _norm_exe(str(Path(a).resolve())) == _norm_exe(str(Path(b).resolve()))
     except Exception:
-        return a.lower() == b.lower()
+        return False
 
 
 def check_claude_config(candidates: Optional[List[Path]] = None, running_exe: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -205,8 +213,13 @@ def check_processes(procs: Optional[List[Dict[str, Any]]] = None, own_pid: Optio
     own_root = root_of(by_pid[own]) if own in by_pid and own in pids else None
     roots = sorted({root_of(p) for p in mine} - ({own_root} if own_root is not None else set()))
     if roots:
-        desc = ", ".join(f"PID {r}" + (f" (desde {time.strftime('%H:%M', time.localtime(by_pid[r]['started']))})"
-                                      if by_pid[r].get("started") else "") for r in roots)
+        def _d(r: int) -> str:
+            p = by_pid[r]
+            t = f" desde {time.strftime('%H:%M', time.localtime(p['started']))}" if p.get("started") else ""
+            par = by_pid.get(p.get("ppid"))
+            pn = f", lanzado por {par['name']} (PID {par['pid']})" if par else ""
+            return f"PID {r} ({p.get('name') or '?'}{t}{pn}): {(p.get('cmdline') or '')[:110]}"
+        desc = "; ".join(_d(r) for r in roots)
         out.append(_r("proc_neocp", WARN, f"hay otro servidor NeoCP vivo además de este: {desc}. Un servidor viejo "
                       "se queda con los puertos MIDI y el nuevo no conecta.",
                       "cierra Claude Desktop del todo (taskkill /f /im claude.exe) y, si sigue ahí, termina ese proceso"))

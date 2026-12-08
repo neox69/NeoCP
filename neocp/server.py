@@ -315,7 +315,10 @@ def doctor() -> Dict[str, Any]:
     ports, the Cubase script installed vs the one this version ships, the listening input, the results folder and
     the live link to Cubase. Read-only. The same report is printed by `neocp doctor` in a console."""
     from . import doctor as D
-    b = _bridge
+    try:
+        b = bridge()  # conecta si aún no se había usado ninguna herramienta de Cubase
+    except Exception:
+        b = _bridge
     info = b.info if (b is not None and getattr(b, "connected", False)) else None
     health = None
     if b is not None:
