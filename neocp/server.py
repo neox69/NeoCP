@@ -608,6 +608,22 @@ def get_selected_track_info(include_parameters: bool = True) -> Dict[str, Any]:
     return d
 
 
+def _frozen_note(b: CubaseBridge, names: List[str]) -> Optional[Dict[str, Any]]:
+    """Frozen channels among `names`, as {frozen: [...], issue: text}; None when none is frozen or Cubase does not
+    answer (a review must never fail because of this extra look)."""
+    try:
+        frozen, _ = _frozen_channels(b)
+    except CubaseError:
+        return None
+    want = {str(n) for n in names}
+    hit = [f["name"] for f in frozen if f["name"] in want]
+    if not hit:
+        return None
+    return {"frozen": hit,
+            "issue": f"{len(hit)} frozen track(s): their plug-ins can be changed but nothing they do is heard until "
+                     f"they are unfrozen ({', '.join(map(str, hit[:12]))}{' ...' if len(hit) > 12 else ''})."}
+
+
 @tool
 def review_project() -> Dict[str, Any]:
     """Instant project review from the live mirror (no audio needed): forgotten solos/mutes, armed tracks,
@@ -645,6 +661,9 @@ def review_project() -> Dict[str, Any]:
                      if _flag(b, f"ch{c['bank_slot']}.send{i}.on"))
     if tr and not sends_used:
         add("low", "No sends active: no shared reverb/delay space.", "create_track('fx') + load_effect('REVerence') + set_send")
+    fz = _frozen_note(b, [c["name"] for c in tr])
+    if fz:
+        add("info", fz["issue"], "unfreeze_track(track) before changing its plug-ins")
     tempo = b.transport.get("tempo")
     if tempo is not None and abs(tempo - 120) < 0.01:
         add("info", "Tempo is still the default 120 BPM.", "set_tempo(bpm)")
@@ -2959,6 +2978,10 @@ def project_state_check(names: Optional[List[str]] = None, types: Optional[List[
     direct = [rows[k]["name"] for k in sel if str(rows[k]["output"] or "").lower().replace(" ", "") in
               ("stereoout", "salidaestéreo", "stereoout1") and "output" not in str(rows[k]["type"]).lower()]
     out["routed_directly_to_main_output"] = direct[:40]
+    fz = _frozen_note(b, [rows[k]["name"] for k in sel])
+    if fz:
+        out["frozen"] = fz["frozen"]
+        issues.append(fz["issue"])
     out["issues"] = issues or ["No solo active and nothing muted: everything sounds."]
     if full:
         out["rows"] = [{k2: v2 for k2, v2 in rows[k].items() if k2 != "mute_flag"} for k in sel]
@@ -4726,8 +4749,8 @@ def write_automation(track: TrackRef, target: str = "volume", start_bar: Optiona
         b.set("transport.stop", 1.0)
         time.sleep(0.05)
         b.set("transport.stop", 0.0)
-        b.set(f"{pre}.awrite", 0.0)
-        b.set(f"{pre}.aread", 1.0)
+        b.set_and_wait(f"{pre}.awrite", 0.0)   # esperar a que Cubase lo confirme: así la pista queda en Read de verdad
+        b.set_and_wait(f"{pre}.aread", 1.0)
         if restore_touch_mode:
             b.command("Automation", "Automation Mode - Touch")
     out = {"track": name, "target": tgt.get("label", target), "start_bar": start_bar, "bars": bars,

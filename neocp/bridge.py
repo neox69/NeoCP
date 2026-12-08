@@ -443,15 +443,10 @@ class CubaseBridge:
         if sid is None:
             raise CubaseError(f"command '{category}/{command}' is not bound by the bridge script "
                               f"(use search_commands to find the exact category/command)")
-        if self.write_mode == "sysex":
-            self.request("cmd", category=category, command=command)
-        else:
-            ch, nrpn = P.slot_address(sid)
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 1.0):
-                self.link.send_cc(c, cc, v)
-            time.sleep(0.02)
-            for c, cc, v in P.nrpn_messages(ch, nrpn, 0.0):
-                self.link.send_cc(c, cc, v)
+        # SIEMPRE por la petición "cmd": el script pone el comando a 1 una sola vez y lo suelta en el siguiente idle,
+        # así Cubase lo ejecuta una sola vez. Por NRPN el valor llega en dos tramos (MSB y LSB, 0 -> 0,99 -> 1) y un
+        # comando de Cubase podía dispararse con los dos: "Locate Next Marker" saltaba a veces dos marcadores.
+        self.request("cmd", category=category, command=command)
 
     def action(self, name: str, times: int = 1) -> Dict[str, Any]:
         r = self.request("action", name=name, times=times)

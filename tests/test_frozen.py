@@ -116,3 +116,29 @@ def test_writing_into_a_frozen_channel_warns(fake):
     assert any("FROZEN" in w for w in r.get("warnings", []))
     r2 = json.loads(S.set_object_parameter("VEU ESTROFA 2", tag=1025, value=0.5, root="mixconsole"))
     assert not any("FROZEN" in w for w in r2.get("warnings", []))
+
+
+def test_review_and_state_check_mention_frozen_tracks(monkeypatch):
+    from neocp import server as S
+    monkeypatch.setattr(S, "_frozen_channels", lambda b, names=None: ([{"name": "Compressor", "id": 1, "type": "AudioChannel"},
+                                                                       {"name": "Fuera", "id": 2, "type": "AudioChannel"}], 2))
+    note = S._frozen_note(None, ["Compressor", "Otra"])
+    assert note["frozen"] == ["Compressor"] and "unfrozen" in note["issue"]
+    assert S._frozen_note(None, ["Otra"]) is None
+
+    def boom(b, names=None):
+        raise S.CubaseError("timeout")
+    monkeypatch.setattr(S, "_frozen_channels", boom)
+    assert S._frozen_note(None, ["Compressor"]) is None
+
+
+def test_the_reviews_include_the_frozen_finding(mock_bridge, monkeypatch):
+    import json
+    from neocp import server as S
+    chans = mock_bridge.request("da_channels", root="mixconsole", offset=0, limit=60, timeout=10).get("channels", [])
+    names = [c.get("title") for c in chans][:1] + [c["name"] for c in mock_bridge.bank_channels()][:1]
+    monkeypatch.setattr(S, "_frozen_channels", lambda b, names_=None: ([{"name": n, "id": 1, "type": "x"} for n in names], len(names)))
+    r = json.loads(S.review_project())
+    assert any("frozen" in f["finding"] for f in r["findings"])
+    st = json.loads(S.project_state_check())
+    assert st.get("frozen") and any("frozen" in i for i in st["issues"])
