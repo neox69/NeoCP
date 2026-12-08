@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -126,7 +127,8 @@ def tool(fn):
     """Register an MCP tool that converts errors into readable messages."""
     import functools
 
-    exempt = fn.__name__ in ("stop_notes", "connection_status", "bridge_health", "search_commands", "list_command_categories")
+    exempt = fn.__name__ in ("stop_notes", "connection_status", "bridge_health", "search_commands", "list_command_categories",
+                             "doctor")
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
@@ -305,6 +307,24 @@ def _select(b: CubaseBridge, track: Any) -> Dict[str, Any]:
 
 
 # ============================================================ connection / session
+
+@tool
+def doctor() -> Dict[str, Any]:
+    """Diagnose the NeoCP installation: which code is running (and from where), which neocp Claude Desktop
+    launches (every claude_desktop_config.json it can find), other NeoCP servers still alive holding the MIDI
+    ports, the Cubase script installed vs the one this version ships, the listening input, the results folder and
+    the live link to Cubase. Read-only. The same report is printed by `neocp doctor` in a console."""
+    from . import doctor as D
+    b = _bridge
+    info = b.info if (b is not None and getattr(b, "connected", False)) else None
+    health = None
+    if b is not None:
+        try:
+            health = b.health(probe=False)
+        except Exception:
+            health = None
+    return D.run(info=info, health=health, live=True)
+
 
 @tool
 def connection_status() -> Dict[str, Any]:
@@ -4780,6 +4800,9 @@ def transcribe_reference(path: str = "~/Music/reference.wav") -> str:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":  # `neocp doctor`: diagnosis in the console, no server
+        from .doctor import main as doctor_main
+        raise SystemExit(doctor_main(sys.argv[2:]))
     mcp.run()
 
 

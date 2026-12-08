@@ -25,6 +25,7 @@ dev = ["pytest>=7"]
 [project.scripts]
 neocp = "neocp.server:main"
 neocp-install = "neocp.install:main"
+neocp-doctor = "neocp.doctor:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["neocp"]
