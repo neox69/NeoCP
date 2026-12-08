@@ -211,7 +211,17 @@ def check_processes(procs: Optional[List[Dict[str, Any]]] = None, own_pid: Optio
             p = by_pid[p["ppid"]]
         return p["pid"]
     own_root = root_of(by_pid[own]) if own in by_pid and own in pids else None
-    roots = sorted({root_of(p) for p in mine} - ({own_root} if own_root is not None else set()))
+    # los ancestros de este servidor (el lanzador neocp.exe que arranca Claude Desktop) son este mismo servidor
+    mine_ids = set()
+    cur, seen = by_pid.get(own), set()
+    while cur is not None and cur["pid"] not in seen:
+        seen.add(cur["pid"])
+        mine_ids.add(cur["pid"])
+        cur = by_pid.get(cur["ppid"])
+    mine = [p for p in mine if p["pid"] not in mine_ids]
+    pids = {p["pid"] for p in mine}
+    own_root = None
+    roots = sorted({root_of(p) for p in mine})
     if roots:
         def _d(r: int) -> str:
             p = by_pid[r]

@@ -143,3 +143,10 @@ def test_doctor_tool_connects_the_bridge_when_not_yet_used(monkeypatch):
     monkeypatch.setattr(S, "bridge", lambda connect=True: B())
     r = json.loads(S.doctor())
     assert any(x["id"] == "cubase" and x["status"] == "ok" for x in r["results"])
+
+
+def test_launcher_above_this_server_is_not_another_server_even_if_the_child_command_has_no_neocp():
+    procs = [_p(5, 1, "claude", "claude.exe"), _p(10, 5, r"C:\x\neocp.exe", "neocp.exe"),
+             _p(11, 10, r"C:\x\python.exe -c main()", "python.exe")]
+    msg = next(r for r in D.check_processes(procs, own_pid=11) if r["id"] == "proc_neocp")
+    assert msg["status"] == D.OK
