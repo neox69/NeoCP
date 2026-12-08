@@ -2145,10 +2145,24 @@ def get_param_all_channels(parameter: Optional[str] = None, tags: Optional[List[
     return out
 
 
+def _slot_active(slot: Dict[str, Any]) -> Optional[bool]:
+    """True/False from the slot's 'activate' switch (tag 4098: 'Activo' / 'Desact.'); None when it has none."""
+    a = slot.get("activate")
+    if not a or slot.get("empty"):
+        return None
+    if a.get("value") is not None:
+        return float(a["value"]) > 0.5
+    d = str(a.get("display") or "").strip().lower()
+    if not d:
+        return None
+    return not d.startswith(("desact", "off", "inact", "no"))
+
+
 @tool
 def get_chain(channel: Union[int, str], include_params: bool = True, max_params: int = 8,
               params_filter: Optional[List[str]] = None, container_id: Optional[int] = None) -> Dict[str, Any]:
-    """The whole insert chain of a mixer channel in ONE call: slot, plug-in name, uid, bypass state and the
+    """The whole insert chain of a mixer channel in ONE call: slot, plug-in name, uid, bypass state, `active`
+    (False when the plug-in is switched OFF with its power button, different from bypass) and the
     first few parameters (or those matching params_filter titles, e.g. ['gain','threshold']) with their display
     values. channel = name ('Lead Vocal'), 'uid:<uid>' or host object id. The insert container is found
     automatically (container_id overrides it). Follow up with get_object_parameters('Channel/Plugin') for all
@@ -2165,6 +2179,9 @@ def get_chain(channel: Union[int, str], include_params: bool = True, max_params:
         if s.get("activate"):
             item["activate"] = {"title": s["activate"].get("title"), "display": s["activate"].get("display"),
                                 "tag": s["activate"].get("tag")}
+        act = _slot_active(s)
+        if act is not None:
+            item["active"] = act  # False = switched OFF (not the same as bypass): it does nothing and costs no CPU
         if s.get("empty"):
             item["empty"] = True
         if s.get("bypassed") is not None:
@@ -2940,6 +2957,25 @@ def _channel_audible(b: CubaseBridge, channel_id: int) -> Tuple[bool, str]:
     return False, f"'{v['name']}' is not heard: {v['why_silent']}. Unmute it first."
 
 
+def _inactive_master_inserts(b: CubaseBridge, rows: List[Dict[str, Any]], limit: int = 6) -> List[Dict[str, Any]]:
+    """Plug-ins switched OFF in the inserts of the master buses (output channels and any channel whose name has
+    'master'): someone switched them off and nobody notices. Reading only; a chain that cannot be read is skipped."""
+    out: List[Dict[str, Any]] = []
+    cand = [r for r in rows if "output" in str(r.get("type") or "").lower() or "master" in str(r.get("name") or "").lower()]
+    for r in cand[:limit]:
+        cid = r.get("id")
+        if cid is None:
+            continue
+        try:
+            res = b.request("da_chain", root="mixconsole", object_id=cid, include_params=False, timeout=20)
+        except CubaseError:
+            continue
+        names = [str(sl.get("name")) for sl in res.get("slots", []) if sl.get("name") and _slot_active(sl) is False]
+        if names:
+            out.append({"channel": r.get("name"), "plugins": names})
+    return out
+
+
 @tool
 def project_state_check(names: Optional[List[str]] = None, types: Optional[List[str]] = None,
                         full: bool = False) -> Dict[str, Any]:
@@ -2982,6 +3018,11 @@ def project_state_check(names: Optional[List[str]] = None, types: Optional[List[
     if fz:
         out["frozen"] = fz["frozen"]
         issues.append(fz["issue"])
+    off = _inactive_master_inserts(b, [rows[k] for k in sel])
+    if off:
+        out["inactive_inserts_on_master_buses"] = off
+        issues.append("Switched-OFF plug-ins on the master buses (they do nothing): " + "; ".join(
+            f"{o['channel']}: {', '.join(o['plugins'][:8])}{' ...' if len(o['plugins']) > 8 else ''}" for o in off))
     out["issues"] = issues or ["No solo active and nothing muted: everything sounds."]
     if full:
         out["rows"] = [{k2: v2 for k2, v2 in rows[k].items() if k2 != "mute_flag"} for k in sel]
@@ -3576,7 +3617,7 @@ def ab_prepare(changes: List[Dict[str, Any]], label: str = "", mode: str = "audi
             except Exception as e:
                 warnings.append(f"could not record the clips ({e}); switching live in Cubase instead")
                 mode = "live"
-                apply(params, "B")
+                apply(params, "A")  # live also starts from the original state: B is applied only when chosen
         if mode == "live" and level_match:
             mch = match_channel if match_channel is not None else next((p_["channel"] for p_ in params if p_.get("channel")), None)
             try:
@@ -3621,7 +3662,17 @@ def ab_prepare(changes: List[Dict[str, Any]], label: str = "", mode: str = "audi
                 warnings.append(f"level matching failed: {e}")
                 level = {"note": f"No se pudo igualar el volumen ({e}). Compara sabiendo que el volumen puede diferir."}
         if mode == "live":
-            apply(params, "B")
+            apply(params, "A")  # always start from the original state; B is applied only when the user picks it
+            time.sleep(0.1)
+            for p_ in params:  # check by re-reading Cubase, not by trusting the echo of the write
+                try:
+                    now = b.request("da_get", root=p_["root"], object_id=p_["object_id"], tag=p_["tag"], timeout=5)
+                    want = p_["a"].get("value")
+                    if want is not None and now.get("value") is not None and abs(float(now["value"]) - float(want)) > 1e-3:
+                        warnings.append(f"'{p_.get('label')}' did not go back to A (Cubase reads {now.get('display')}): "
+                                        "check it before comparing")
+                except CubaseError:
+                    pass
     sess = AB.ABSession(label or ", ".join(p_["label"] for p_ in params[:2]), params, apply, blind=blind,
                         clips=clips or None, clip_gain_db=clip_gain)
     sess.level = level
@@ -3687,24 +3738,27 @@ def ab_finish(keep: Optional[str] = None) -> Dict[str, Any]:
 
 @tool
 def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] = None, seconds: float = 8.0,
-                 start_bar: Optional[float] = None, interval: float = 0.15, tag: int = 4012,
+                 start_bar: Optional[float] = None, interval: float = 0.15, tag: Optional[int] = None,
                  beats_per_bar: int = 4, threshold: float = 0.01) -> Dict[str, Any]:
     """Meters of ANY channel (buses and FX too, not only the 32 mirrored tracks) over a time window, with HELD
     peak, average and RMS per channel. Single meter readings fall to -inf between hits and tell nothing; this
-    samples the channel peak (tag 4012; use 4009 for the 'Medidor todo' meter) every `interval` s while the
-    transport plays (it is started and stopped, from start_bar when given) and answers per channel: peak_hold,
-    avg, rms, active_ratio (share of samples above threshold) and has_signal. names/types filter channels
+    samples the channel meter every `interval` s while the transport plays (it is started and stopped, from
+    start_bar when given) and answers per channel: peak_hold, avg, rms, active_ratio (share of samples above
+    threshold) and has_signal. tag=None (default): reads BOTH meters, 4009 ('Medidor todo') and 4012 (channel
+    peak), and reports the one that carries signal (4009 first), because on some projects 4012 reads zero on
+    every channel; `warning` says so when everything is zero. Give tag to force one. names/types filter channels
     (substrings, e.g. names=['VEU'], types=['GroupChannel']). Values are Cubase's normalized 0..1 meter scale."""
     b = bridge()
     seconds = min(float(seconds), 120.0)
     started = False
+    tags = [int(tag)] if tag is not None else [4009, 4012]
     if start_bar is not None:
         _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
     if not b.is_playing(0.1)["playing"]:
         b.set("transport.play", 1.0)
         started = True
         time.sleep(0.25)
-    series: Dict[str, List[float]] = {}
+    series: Dict[int, Dict[str, List[float]]] = {t: {} for t in tags}
     meta: Dict[str, Dict[str, Any]] = {}
     end = time.time() + seconds
     reads = 0
@@ -3712,16 +3766,17 @@ def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] =
         while time.time() < end:
             off = 0
             while True:
-                r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[int(tag)], types=types,
+                r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=tags, types=types,
                               names=names, timeout=10)
                 reads += 1
                 for c in r.get("channels", []):
                     for prm in c.get("params", []):
                         v = prm.get("value")
-                        if v is None:
+                        t = prm.get("tag")
+                        if v is None or t not in series:
                             continue
                         key = c.get("uid") or str(c.get("id"))
-                        series.setdefault(key, []).append(float(v))
+                        series[t].setdefault(key, []).append(float(v))
                         meta[key] = {"name": c.get("title"), "type": c.get("type")}
                 if not r.get("more") or not r.get("channels"):
                     break
@@ -3730,8 +3785,10 @@ def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] =
     finally:
         if started:
             _transport_stop(b)
+    # the meter that shows signal wins; the order of `tags` breaks ties (4009 first)
+    used = next((t for t in tags if any(max(v) > threshold for v in series[t].values())), tags[0])
     rows = []
-    for key, vals in series.items():
+    for key, vals in series[used].items():
         n = len(vals)
         rows.append({"name": meta[key]["name"], "type": meta[key]["type"], "samples": n,
                      "peak_hold": round(max(vals), 4), "avg": round(sum(vals) / n, 4),
@@ -3739,8 +3796,15 @@ def meter_window(names: Optional[List[str]] = None, types: Optional[List[str]] =
                      "active_ratio": round(sum(1 for v in vals if v > threshold) / n, 3),
                      "has_signal": max(vals) > threshold})
     rows.sort(key=lambda r: -r["peak_hold"])
-    return {"seconds": seconds, "reads": reads, "tag": tag, "channels": rows,
-            "silent": [r["name"] for r in rows if not r["has_signal"]]}
+    out = {"seconds": seconds, "reads": reads, "tag": used, "tags_checked": tags, "channels": rows,
+           "silent": [r["name"] for r in rows if not r["has_signal"]]}
+    if rows and not any(r["has_signal"] for r in rows):
+        out["warning"] = ("every channel read zero on " + ", ".join(str(t) for t in tags) + ": the transport may not "
+                          "have been playing, the passage may be silent, or these meters are not available in this "
+                          "project. Do not read it as 'no signal' without checking by ear or with listen_to_channel.")
+    elif tag is None and used != tags[0]:
+        out["note"] = f"meter {tags[0]} read zero; used {used}, which carries signal."
+    return out
 
 
 def _record_solo_channel(b: CubaseBridge, channel: Union[int, str], seconds: float, start_bar: Optional[float],
@@ -4136,86 +4200,145 @@ def _bar_ranges(bars: List[float]) -> str:
     return ", ".join(fmt(x) if x == y else f"{fmt(x)}-{fmt(y)}" for x, y in runs)
 
 
-@tool
-def activity_map(tracks: Optional[List[TrackRef]] = None, start_bar: float = 1.0, end_bar: Optional[float] = None,
-                 resolution_bars: float = 1.0, threshold: float = 0.02, beats_per_bar: int = 4,
-                 dry_run: bool = False, max_passes: int = 12) -> Dict[str, Any]:
-    """In which BARS does each track make sound? Plays the song and samples the track meters (no audio routing
-    needed), then answers per track with the active bar ranges ('1-8, 17-24'), first/last active bar and peak,
-    plus the tracks that stay silent. Use it instead of asking the user "in which bars does X play?".
-    Cubase mirrors the mixer in pages of 32 tracks and each page needs one pass of playback, so pass `tracks`
-    (names or indexes) to limit the passes; dry_run=True only estimates the time. threshold = meter level
-    (0..1 Cubase scale) above which a bar counts as active. The bank is put back where it was."""
-    b = bridge()
-    end = _song_end_bar(b, end_bar, beats_per_bar)
+_activity_partial: Dict[str, Any] = {}
+_ACTIVITY_MIN_CHUNK = 20.0
+
+
+def _activity_estimate(b: CubaseBridge, start_bar: float, end_bar: Optional[float], bpb: int) -> Tuple[float, float, str]:
+    """(end_bar, seconds, how) WITHOUT touching the transport or the cursor: uses the tempo map when one is cached,
+    otherwise the tempo at the cursor (and says so). Building the map moves the cursor every 20 s of song and was
+    what made `dry_run` time out on long projects."""
+    cache = getattr(b, "_tempo_cache", None)
+    tmap = cache["map"] if cache and cache.get("epoch") == b.epoch else None
+    tr = b.transport
+    fmt = tr.get("cursor_format")
+    bpm = float(tr.get("tempo") or 120.0)
+    end = end_bar
+    if end is None:
+        end = _bar_from_position(tr.get("right"), bpb, fmt)
+    if end is None:
+        right_s = TM.parse_seconds(tr.get("right"), fmt)
+        if not right_s or right_s <= 1:
+            raise ValueError("give end_bar (the right locator could not be read)")
+        end = tmap.seconds_to_bar(right_s, bpb) if tmap is not None else 1 + right_s * bpm / (60.0 * bpb)
     if end <= start_bar:
         raise ValueError(f"end_bar ({end}) must be after start_bar ({start_bar})")
+    if tmap is not None:
+        return end, tmap.seconds_between_bars(start_bar, end, bpb), "tempo map (cached)"
+    return end, (end - start_bar) * bpb * 60.0 / bpm, f"constant tempo {bpm:g} BPM (estimate; the real run follows the tempo map)"
+
+
+@tool
+def activity_map(tracks: Optional[List[str]] = None, start_bar: float = 1.0, end_bar: Optional[float] = None,
+                 resolution_bars: float = 1.0, threshold: float = 0.02, beats_per_bar: int = 4,
+                 dry_run: bool = False, max_passes: int = 12, chunk_s: float = 90.0,
+                 resume: bool = False) -> Dict[str, Any]:
+    """In which BARS does each channel make sound? Plays the song ONCE and samples the meters of every channel
+    directly (tracks, groups, FX: no 32-track pages, no extra passes), then answers per channel with the active bar
+    ranges ('1-8, 17-24'), first/last active bar and peak, plus the channels that stay silent. tracks = name
+    substrings to limit it (indexes only work for the mirrored page). dry_run=True only ESTIMATES (no playback, no
+    cursor move, no tempo-map scan). Long songs are done in chunks of `chunk_s` seconds of playback so a call never
+    runs past the client's time limit: when `complete` is false, call again with resume=True (same arguments) and
+    it continues where it stopped, merging the results. threshold = meter level (0..1) above which a bar counts as
+    active. max_passes is kept for compatibility and ignored."""
+    b = bridge()
+    bpb = beats_per_bar
     res_bars = max(0.25, float(resolution_bars))
-    timing = _Timing(b, start_bar, end, beats_per_bar)
-    seconds = timing.seconds
-    nbins = max(1, int(math.ceil((end - start_bar) / res_bars - 1e-9)))
-    size = b.bank_size
-    start_page = b.bank_offset // size
-    wanted: Optional[set] = None
+    names: Optional[List[str]] = None
     if tracks:
-        wanted = {_resolve_track(b, t) for t in tracks}
-        pages = sorted({i // size for i in wanted})
-    else:
-        pages, pg = [], 0
-        while pg < max_passes:
-            if b.move_bank(pg) < pg or not b.bank_channels():
-                break
-            pages.append(pg)
-            pg += 1
-    if len(pages) > max_passes:
-        raise ValueError(f"{len(pages)} passes needed (max_passes={max_passes}): pass fewer tracks")
-    est = len(pages) * (seconds + 3.0)
+        names = []
+        for t in tracks:
+            if isinstance(t, int) or (isinstance(t, str) and t.strip().isdigit()):
+                chans = {c["index"]: c["name"] for c in b.bank_channels()}
+                if int(t) not in chans:
+                    raise ValueError(f"track index {t} is not on the mirrored page: give the name instead")
+                names.append(chans[int(t)])
+            else:
+                names.append(str(t))
+    chunk_s = max(_ACTIVITY_MIN_CHUNK, min(float(chunk_s), 110.0))
     if dry_run:
-        b.move_bank(start_page)
-        return {"passes": len(pages), "pages": pages, "song_seconds": round(seconds, 1),
-                "estimated_seconds": round(est), "bars": [start_bar, end]}
+        end, secs, how = _activity_estimate(b, start_bar, end_bar, bpb)
+        return {"dry_run": True, "bars": [start_bar, end], "song_seconds": round(secs, 1), "passes": 1,
+                "chunks": max(1, int(math.ceil(secs / chunk_s))), "chunk_s": chunk_s,
+                "estimated_seconds": round(secs + 3.0 * max(1, int(math.ceil(secs / chunk_s)))), "basis": how,
+                "note": "estimate only: nothing was played or moved"}
+    end = _song_end_bar(b, end_bar, bpb)
+    if end <= start_bar:
+        raise ValueError(f"end_bar ({end}) must be after start_bar ({start_bar})")
+    key = json.dumps([start_bar, end, res_bars, names, bpb])
+    nbins = max(1, int(math.ceil((end - start_bar) / res_bars - 1e-9)))
+    st = _activity_partial if (resume and _activity_partial.get("key") == key) else None
+    if st is None:
+        _activity_partial.clear()
+        _activity_partial.update({"key": key, "next_bar": start_bar, "series": {4009: {}, 4012: {}}, "meta": {},
+                                  "seconds_played": 0.0})
+        st = _activity_partial
+    cur = float(st["next_bar"])
     if _flag(b, "transport.play"):
         transport.__wrapped__("stop")
-    found: List[Dict[str, Any]] = []
+    full = _Timing(b, cur, end, bpb)
+    chunk_end = min(end, full.bar_at(chunk_s))
+    chunk_end = start_bar + max(1, math.floor((chunk_end - start_bar) / res_bars + 1e-9)) * res_bars
+    chunk_end = min(chunk_end, end)
+    if chunk_end <= cur:
+        chunk_end = min(end, cur + res_bars)
+    timing = _Timing(b, cur, chunk_end, bpb)
+    seconds = timing.seconds
+    tags = [4009, 4012]
+    _locate(b, "cursor", cur, beats_per_bar=bpb)
+    time.sleep(0.15)
+    b.set("transport.play", 1.0)
+    b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
+    t0 = time.perf_counter()
     try:
-        for pg in pages:
-            if b.move_bank(pg) < pg:
-                continue
-            chans = [c for c in b.bank_channels() if wanted is None or c["index"] in wanted]
-            if not chans:
-                continue
-            peaks = {c["index"]: [0.0] * nbins for c in chans}
-            _locate(b, "cursor", start_bar, beats_per_bar=beats_per_bar)
-            time.sleep(0.15)
-            b.set("transport.play", 1.0)
-            b.wait_for(lambda: bool(_flag(b, "transport.play")), 1.5)
-            t0 = time.perf_counter()
-            try:
-                while True:
-                    t = time.perf_counter() - t0
-                    if t >= seconds:
-                        break
-                    meters = _read_meters(b)
-                    k = min(nbins - 1, max(0, int((timing.bar_at(t) - start_bar) / res_bars)))
-                    for c in chans:
-                        v = meters.get(f"ch{c['bank_slot']}.meter")
-                        if v is not None and float(v) > peaks[c["index"]][k]:
-                            peaks[c["index"]][k] = float(v)
-                    time.sleep(0.04)
-            finally:
-                _transport_stop(b)
-            for c in chans:
-                arr = peaks[c["index"]]
-                active = [round(start_bar + i * res_bars, 2) for i, v in enumerate(arr) if v > threshold]
-                found.append({"track": c["name"], "index": c["index"], "active": _bar_ranges(active) or None,
-                              "active_bars": len(active) * res_bars, "first_bar": active[0] if active else None,
-                              "last_bar": active[-1] if active else None, "peak": round(max(arr), 3)})
+        while True:
+            t = time.perf_counter() - t0
+            if t >= seconds:
+                break
+            k = min(nbins - 1, max(0, int((timing.bar_at(t) - start_bar) / res_bars)))
+            off = 0
+            while True:
+                r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=tags, names=names, timeout=10)
+                for c in r.get("channels", []):
+                    ck = c.get("uid") or str(c.get("id"))
+                    st["meta"][ck] = {"name": c.get("title"), "type": c.get("type")}
+                    for prm in c.get("params", []):
+                        tg, v = prm.get("tag"), prm.get("value")
+                        if v is None or tg not in st["series"]:
+                            continue
+                        arr = st["series"][tg].setdefault(ck, [0.0] * nbins)
+                        if float(v) > arr[k]:
+                            arr[k] = float(v)
+                if not r.get("more") or not r.get("channels"):
+                    break
+                off = r["next_offset"]
+            time.sleep(0.04)
     finally:
-        b.move_bank(start_page)
-    found.sort(key=lambda r: r["index"])
-    return {"bars": [start_bar, end], "resolution_bars": res_bars, "threshold": threshold, "passes": len(pages),
-            **timing.info(),
-            "tracks": [r for r in found if r["active"]], "silent": [r["track"] for r in found if not r["active"]]}
+        _transport_stop(b)
+    st["next_bar"] = chunk_end
+    st["seconds_played"] += seconds
+    used = next((tg for tg in tags if any(max(a) > threshold for a in st["series"][tg].values())), tags[0])
+    rows = []
+    for ck, arr in st["series"][used].items():
+        active = [round(start_bar + i * res_bars, 2) for i, v in enumerate(arr) if v > threshold]
+        rows.append({"track": st["meta"][ck]["name"], "type": st["meta"][ck]["type"], "active": _bar_ranges(active) or None,
+                     "active_bars": len(active) * res_bars, "first_bar": active[0] if active else None,
+                     "last_bar": active[-1] if active else None, "peak": round(max(arr), 3)})
+    rows.sort(key=lambda r_: (r_["first_bar"] is None, r_["first_bar"] or 0))
+    complete = chunk_end >= end - 1e-9
+    out: Dict[str, Any] = {"complete": complete, "bars": [start_bar, end], "done_until_bar": round(chunk_end, 3),
+                           "resolution_bars": res_bars, "threshold": threshold, "meter_tag": used,
+                           "seconds_played": round(st["seconds_played"], 1), **timing.info(),
+                           "tracks": [r_ for r_ in rows if r_["active"]], "silent": [r_["track"] for r_ in rows if not r_["active"]]}
+    if rows and not any(r_["active"] for r_ in rows):
+        out["warning"] = "every channel read zero: the passage may be silent or these meters unavailable; do not read it as 'nothing plays'"
+    if complete:
+        _activity_partial.clear()
+    else:
+        out["next_start_bar"] = round(chunk_end, 3)
+        out["note"] = ("PARTIAL result (the call is limited in time): call activity_map again with resume=True and the "
+                       "same arguments to continue from the next bar; results are merged.")
+    return out
 
 
 @tool

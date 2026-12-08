@@ -16,6 +16,14 @@ Resumen: NeoCP ahora **se diagnostica solo** (`neocp doctor`), **sabe qué pista
 **Al actualizar:** el script de Cubase cambia de versión (1.5.0). Ejecuta `neocp-install`, pulsa **Reload Scripts** en el MIDI Remote Manager de Cubase y reinicia Claude Desktop; `neocp doctor` te dirá si el script cargado no coincide.
 
 
+### Correcciones tras mezclar un proyecto real (solo servidor: no hace falta recargar el script de Cubase)
+* **Panel A/B en modo audio:** el botón *Reproducir* ya no se queda muerto. Los clips se precargan, cada descarga se reintenta hasta 3 veces, `loaded` solo se marca cuando los dos están decodificados y cualquier error se muestra en pantalla (antes se perdía en silencio). El servidor del panel acepta ráfagas de conexiones (cola de 128) y cierra bien cada respuesta.
+* **`ab_prepare` en modo live** arranca siempre en **A** (el proyecto no se toca hasta pulsar B); se comprueba releyendo Cubase, no el eco de la escritura.
+* **`meter_window`** lee los dos medidores (4009 y 4012) y usa el que da señal; si todo sale a cero lo dice en `warning`.
+* **`activity_map`** ya no recorre bancos de 32 pistas: lee los medidores de todos los canales en **una sola** reproducción. `dry_run` solo estima (no mueve cursor, banco ni transporte) y las canciones largas se hacen por trozos de ≤ 90 s con `resume=True`.
+* **`get_chain`** da `active` por plugin (apagado con su botón ≠ bypass) y **`project_state_check`** avisa de plugins apagados en los buses master.
+* **`bridge_health`**: `connected=false` justo tras arrancar el servidor significa «sin handshake todavía», no «Cubase caído»; ahora lo explica (`handshake_done`, `state`).
+
 ### Comandos de Cubase: una sola ejecución
 * `transport next_marker` / `previous_marker` (y cualquier comando de Cubase) saltaban **a veces dos marcadores** en vez de uno. Comprobado en un proyecto real con 14 marcadores: tres pulsaciones cayeron en los compases 23, 31 y 47, saltándose el 7 y el 39. Los comandos se mandaban por NRPN, que llega en dos tramos (0 → 0,99 → 1), y Cubase podía ejecutarlos con los dos. Ahora todos los comandos van por la petición `cmd` del script, que los activa una sola vez.
 

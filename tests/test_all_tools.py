@@ -83,7 +83,7 @@ def args_for(name, wav):
         "set_object_parameter_units": {"object_id": 7, "tag": 4300, "value": -2, "unit": "dB"},
         "send_destination": {"channel": "Compressor"},
         "measure_song_loudness": {"start_bar": 1, "end_bar": 1.5, "tail_seconds": 0.1},
-        "activity_map": {"tracks": ["Bass"], "end_bar": 1.5}, "bridge_health": {},
+        "activity_map": {"tracks": ["Vocal"], "end_bar": 1.5}, "bridge_health": {},
         "mixer_overview": {"all_pages": True},
         "get_tempo_map": {}, "meter_window": {"seconds": 0.3, "interval": 0.05},
         "listen_to_channel": {"channel": "Compressor", "seconds": 0.2}, "system_load": {"sample_s": 0.2},

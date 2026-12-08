@@ -265,9 +265,36 @@ def test_measure_song_loudness_needs_a_valid_range(mock_bridge, monkeypatch):
 def test_activity_map_dry_run_and_structure(mock_bridge):
     est = call(S.activity_map, dry_run=True, end_bar=9)
     assert est["passes"] == 1 and est["song_seconds"] == 16.0 and est["estimated_seconds"] > 16
-    r = call(S.activity_map, tracks=["Bass"], end_bar=1.5, resolution_bars=0.25)
-    assert r["passes"] == 1 and r["resolution_bars"] == 0.25
-    assert "Bass" in r["silent"] or any(t["track"] == "Bass" for t in r["tracks"])  # mock meters carry no signal
+    r = call(S.activity_map, tracks=["Vocal"], end_bar=1.5, resolution_bars=0.25)
+    assert r["complete"] is True and r["resolution_bars"] == 0.25
+    assert r["tracks"] == [] and "silent" in r  # the mock's channels carry no meter parameters
+
+
+def test_activity_map_dry_run_touches_nothing(mock_bridge, monkeypatch):
+    """The estimate must not move the cursor, the bank or the transport (that is what timed out for 140 s)."""
+    seen = []
+    real = mock_bridge.request
+
+    def spy(op, *a, **k):
+        seen.append(op)
+        return real(op, *a, **k)
+
+    monkeypatch.setattr(mock_bridge, "request", spy)
+    monkeypatch.setattr(mock_bridge, "move_bank", lambda *a, **k: (_ for _ in ()).throw(AssertionError("bank moved")))
+    est = call(S.activity_map, dry_run=True, end_bar=137, start_bar=1)
+    assert est["dry_run"] is True and est["chunks"] >= 1 and "time" not in seen and "da_channels" not in seen
+
+
+def test_activity_map_works_in_chunks_and_resumes(mock_bridge, monkeypatch):
+    monkeypatch.setattr(S, "_ACTIVITY_MIN_CHUNK", 1.0)
+    first = call(S.activity_map, end_bar=3, chunk_s=1.0, resolution_bars=0.5)
+    assert first["complete"] is False and first["next_start_bar"] > 1
+    done = first
+    for _ in range(10):
+        if done["complete"]:
+            break
+        done = call(S.activity_map, end_bar=3, chunk_s=1.0, resolution_bars=0.5, resume=True)
+    assert done["complete"] is True and done["done_until_bar"] == 3 and not S._activity_partial
 
 
 def test_bar_ranges_helper():
@@ -276,3 +303,12 @@ def test_bar_ranges_helper():
     assert S._bar_ranges([1.0, 1.5, 2.0, 5.0]) == "1-2, 5"
     assert S._bar_from_position("137.1.1.0") == 137.0 and S._bar_from_position("9.3.1.0") == 9.5
     assert S._bar_from_position("00:01:00") is None
+
+
+def test_health_explains_connected_false_before_the_handshake(mock_bridge):
+    mock_bridge.connected = False  # a freshly started server: no handshake yet, but Cubase answers the ping
+    h = mock_bridge.health(probe=True)
+    assert h["status"] == "ok" and h["connected"] is False and h["handshake_done"] is False
+    assert h["state"] == "needs_handshake" and "handshake" in h["advice"]
+    mock_bridge.connected = True
+    assert mock_bridge.health(probe=True)["state"] == "ready"
