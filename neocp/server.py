@@ -2221,6 +2221,25 @@ def _search_by_display(write, check, result: Dict[str, Any], meta: Dict[str, Any
 
 
 @tool
+def plugin_profiles(reload: bool = False) -> Dict[str, Any]:
+    """Which plug-in profiles NeoCP knows (how a normalized 0..1 value maps to dB / Hz / ms for a plug-in), where
+    they come from (built-in or your own files) and any file that failed to load. set_object_parameter_units uses
+    them as a fast path and always verifies against Cubase's display. To add a plug-in, drop a .json file with the
+    same format as neocp/data/plugin_profiles.json in the profiles folder (NEOCP_PROFILES, default
+    Documents/NeoCP/profiles); your files are checked before the built-in ones. reload=True re-reads the files
+    (no restart needed). Read-only."""
+    st = SC.load_profiles(reload=bool(reload))
+    return {"profiles": st["profiles"], "errors": st["errors"], "user_folder": st["dir"],
+            "user_folder_exists": Path(st["dir"]).is_dir(),
+            "format": {"schema": 1, "profiles": [{"id": "my-plugin", "plugin": "regex of the plug-in name",
+                                                  "params": [{"title": "regex of the parameter title",
+                                                              "scale": {"name": "...", "type": "linear|log",
+                                                                        "unit": "db|hz|ms|pct", "lo": 0, "hi": 1}}]}],
+                       "note": "log: lo plus decades (or hi); optional tag_bands for plug-ins whose parameter "
+                               "titles change with the language (see the built-in Pro-Q 3 entry)."}}
+
+
+@tool
 def set_object_parameter_units(object_id: Union[int, str], tag: int, value: float, unit: Optional[str] = None,
                                root: str = "selected") -> Dict[str, Any]:
     """Set a plug-in/host parameter in REAL units (dB, Hz, kHz, ms, s, %) without computing normalized values.

@@ -29,7 +29,7 @@ from typing import Any, Dict, Optional
 
 READ_ONLY = frozenset({
     # estado y diagnóstico
-    "connection_status", "doctor", "system_load", "performance_probe", "bridge_health", "get_session_info",
+    "connection_status", "doctor", "plugin_profiles", "system_load", "performance_probe", "bridge_health", "get_session_info",
     "get_track_info", "get_selected_track_info", "review_project", "get_transport_state", "get_meters",
     "list_tracks", "mixer_overview", "project_state_check", "journal_history", "list_audio_inputs",
     # buscar y leer objetos de Cubase

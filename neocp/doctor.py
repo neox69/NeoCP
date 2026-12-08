@@ -307,6 +307,20 @@ def check_audio() -> List[Dict[str, Any]]:
     return out
 
 
+def check_profiles() -> List[Dict[str, Any]]:
+    from . import scales as SC
+    st = SC.load_profiles(reload=True)
+    out = []
+    if st["errors"]:
+        e = st["errors"][0]
+        out.append(_r("profiles", WARN, f"{len(st['errors'])} perfil(es) de plugin con errores: {e['file']}: {e['error']}",
+                      "corrige o borra ese archivo .json y usa la herramienta plugin_profiles con reload=True"))
+    mine = [p for p in st["profiles"] if p["origin"] == "user"]
+    out.append(_r("profiles_loaded", OK if not st["errors"] else INFO,
+                  f"{len(st['profiles'])} perfiles de plugin cargados ({len(mine)} tuyos, carpeta: {st['dir']})"))
+    return out
+
+
 def check_export_dir() -> List[Dict[str, Any]]:
     d = Path(os.environ.get("NEOCP_EXPORT_DIR", Path.home() / "Documents" / "NeoCP"))
     try:
@@ -355,6 +369,7 @@ def run(info: Optional[Dict[str, Any]] = None, health: Optional[Dict[str, Any]] 
     res += _safe(lambda: check_ports(live), "ports")
     res += _safe(check_audio, "audio")
     res += _safe(check_export_dir, "export_dir")
+    res += _safe(check_profiles, "profiles")
     if live:
         res += _safe(lambda: check_live(info, health), "cubase")
     counts = {s: sum(1 for r in res if r["status"] == s) for s in (FAIL, WARN, OK, INFO)}

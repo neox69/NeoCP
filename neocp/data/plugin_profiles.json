@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "about": "Perfiles de plugins: cómo pasar un valor normalizado 0..1 de Cubase a unidades reales (dB, Hz, ms, %). Medido en Cubase 16 con VST3. Una entrada solo es un atajo: el resultado siempre se comprueba con el display de Cubase. Para añadir plugins propios, copia este formato en un archivo .json dentro de la carpeta de perfiles del usuario (ver la herramienta plugin_profiles).",
+  "profiles": [
+    {
+      "id": "fabfilter-pro-q-3",
+      "name": "FabFilter Pro-Q 3",
+      "plugin": "pro[- ]?q",
+      "params": [
+        {"title": "^band \\d+ gain$", "scale": {"name": "Pro-Q band gain", "type": "linear", "unit": "db", "lo": -30, "hi": 30}},
+        {"title": "^band \\d+ freq", "scale": {"name": "Pro-Q band frequency", "type": "log", "unit": "hz", "lo": 10, "decades": 3.477}},
+        {"title": "^output (level|gain)$|^output$|^salida$", "scale": {"name": "Pro-Q output", "type": "linear", "unit": "db", "lo": -36, "hi": 36}}
+      ],
+      "tag_bands": {
+        "base": 4201, "stride": 13, "count": 24,
+        "fields": {
+          "gain": {"offset": 3, "scale": {"name": "Pro-Q band gain", "type": "linear", "unit": "db", "lo": -30, "hi": 30}},
+          "freq": {"offset": 2, "scale": {"name": "Pro-Q band frequency", "type": "log", "unit": "hz", "lo": 10, "decades": 3.477}}
+        }
+      }
+    },
+    {
+      "id": "fabfilter-pro-l-2",
+      "name": "FabFilter Pro-L 2",
+      "plugin": "pro[- ]?l",
+      "params": [
+        {"title": "^gain$", "scale": {"name": "Pro-L 2 gain", "type": "linear", "unit": "db", "lo": 0, "hi": 30}}
+      ]
+    },
+    {
+      "id": "fabfilter-pro-c-2",
+      "name": "FabFilter Pro-C 2",
+      "plugin": "pro[- ]?c",
+      "params": [
+        {"title": "^threshold$", "scale": {"name": "Pro-C 2 threshold", "type": "linear", "unit": "db", "lo": -60, "hi": 0}}
+      ]
+    },
+    {
+      "id": "blue-cat-gain",
+      "name": "Blue Cat's Gain",
+      "plugin": "blue ?cat'?s? gain",
+      "note": "120 dB por unidad (0,5 = 0 dB). Es fácil quedarse en -60 dB por un clamp: se verifica siempre.",
+      "params": [
+        {"title": "^gain$", "scale": {"name": "Blue Cat Gain", "type": "linear", "unit": "db", "lo": -60, "hi": 60}}
+      ]
+    }
+  ]
+}
