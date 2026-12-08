@@ -222,18 +222,31 @@ def check_processes(procs: Optional[List[Dict[str, Any]]] = None, own_pid: Optio
     pids = {p["pid"] for p in mine}
     own_root = None
     roots = sorted({root_of(p) for p in mine})
-    if roots:
-        def _d(r: int) -> str:
-            p = by_pid[r]
-            t = f" desde {time.strftime('%H:%M', time.localtime(p['started']))}" if p.get("started") else ""
-            par = by_pid.get(p.get("ppid"))
-            pn = f", lanzado por {par['name']} (PID {par['pid']})" if par else ""
-            return f"PID {r} ({p.get('name') or '?'}{t}{pn}): {(p.get('cmdline') or '')[:110]}"
-        desc = "; ".join(_d(r) for r in roots)
-        out.append(_r("proc_neocp", WARN, f"hay otro servidor NeoCP vivo además de este: {desc}. Un servidor viejo "
-                      "se queda con los puertos MIDI y el nuevo no conecta.",
+    # quién lanzó este servidor: el lanzador neocp.exe más alto de nuestra cadena y su padre (p. ej. claude.exe)
+    chain = [by_pid[i] for i in mine_ids if "neocp" in (by_pid[i]["cmdline"] or "").lower()]
+    own_launcher = min(chain, key=lambda p: p.get("started") or 0) if chain else None
+    own_parent = own_launcher["ppid"] if own_launcher else None
+
+    def _d(r: int) -> str:
+        p = by_pid[r]
+        t = f" desde {time.strftime('%H:%M', time.localtime(p['started']))}" if p.get("started") else ""
+        par = by_pid.get(p.get("ppid"))
+        pn = f", lanzado por {par['name']} (PID {par['pid']})" if par else ""
+        return f"PID {r} ({p.get('name') or '?'}{t}{pn}): {(p.get('cmdline') or '')[:110]}"
+    twins = [r for r in roots if own_parent is not None and by_pid[r]["ppid"] == own_parent]
+    strangers = [r for r in roots if r not in twins]
+    if strangers:
+        out.append(_r("proc_neocp", WARN, f"hay otro servidor NeoCP vivo además de este: "
+                      f"{'; '.join(_d(r) for r in strangers)}. Un servidor viejo se queda con los puertos MIDI y el "
+                      "nuevo no conecta.",
                       "cierra Claude Desktop del todo (taskkill /f /im claude.exe) y, si sigue ahí, termina ese proceso"))
-    else:
+    if twins:
+        par = by_pid.get(own_parent)
+        out.append(_r("proc_neocp_twin", INFO, f"{par['name'] if par else 'el mismo programa'} (PID {own_parent}) ha "
+                      f"lanzado {len(twins) + 1} copias de NeoCP a la vez: {'; '.join(_d(r) for r in twins)}. No es un "
+                      "servidor viejo. Si Cubase responde bien (mira el estado de conexión y los timeouts), no hace falta "
+                      "hacer nada; si hubiera timeouts, deja NeoCP en un solo archivo de configuración de Claude Desktop."))
+    if not strangers and not twins:
         out.append(_r("proc_neocp", OK, "no hay otros servidores NeoCP vivos"))
     return out
 

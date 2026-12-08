@@ -55,7 +55,7 @@ def _p(pid, ppid, cmd, name="python.exe", started=1.0):
 
 def test_another_neocp_server_alive_is_reported():
     procs = [_p(10, 1, r"C:\x\neocp.exe", "neocp.exe"), _p(11, 10, r"python -m neocp.server"),
-             _p(20, 1, r"C:\x\neocp.exe", "neocp.exe"), _p(21, 20, r"python -m neocp.server")]
+             _p(20, 2, r"C:\x\neocp.exe", "neocp.exe"), _p(21, 20, r"python -m neocp.server")]
     res = D.check_processes(procs, own_pid=11)
     msg = next(r for r in res if r["id"] == "proc_neocp")
     assert msg["status"] == D.WARN and "PID 20" in msg["detail"] and "PID 10" not in msg["detail"]
@@ -150,3 +150,24 @@ def test_launcher_above_this_server_is_not_another_server_even_if_the_child_comm
              _p(11, 10, r"C:\x\python.exe -c main()", "python.exe")]
     msg = next(r for r in D.check_processes(procs, own_pid=11) if r["id"] == "proc_neocp")
     assert msg["status"] == D.OK
+
+
+def test_two_copies_started_by_the_same_parent_are_reported_as_info_not_as_an_old_server():
+    # el caso real de Claude Desktop: dos cadenas lanzador -> python lanzadas por el mismo claude.exe
+    procs = [_p(5, 1, "claude", "claude.exe"),
+             _p(18, 5, r"C:\x\neocp.exe", "neocp.exe", started=1000.0), _p(27, 18, r"C:\x\python.exe C:\x\neocp.exe", started=1000.0),
+             _p(28, 27, r"C:\py\python.exe C:\x\neocp.exe", started=1000.0),
+             _p(17, 5, r"C:\x\neocp.exe", "neocp.exe", started=1004.0), _p(44, 17, r"C:\x\python.exe C:\x\neocp.exe", started=1004.0),
+             _p(45, 44, r"C:\py\python.exe C:\x\neocp.exe", started=1004.0)]
+    res = D.check_processes(procs, own_pid=45)
+    twin = next(r for r in res if r["id"] == "proc_neocp_twin")
+    assert twin["status"] == D.INFO and "PID 18" in twin["detail"] and "2 copias" in twin["detail"]
+    assert not any(r["id"] == "proc_neocp" for r in res)
+
+
+def test_a_server_from_another_parent_is_still_a_warning():
+    procs = [_p(5, 1, "claude", "claude.exe"), _p(6, 1, "explorer", "explorer.exe"),
+             _p(17, 5, r"C:\x\neocp.exe", "neocp.exe"), _p(45, 17, r"C:\py\python.exe C:\x\neocp.exe"),
+             _p(60, 6, r"C:\x\neocp.exe", "neocp.exe")]
+    res = D.check_processes(procs, own_pid=45)
+    assert next(r for r in res if r["id"] == "proc_neocp")["status"] == D.WARN
