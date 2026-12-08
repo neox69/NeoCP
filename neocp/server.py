@@ -21,7 +21,7 @@ except ImportError:  # mcp 1.x
 
 from . import __version__
 from . import music as M
-from .bridge import CubaseBridge, CubaseError, SETUP_HINT, _parse_number
+from .bridge import CubaseBridge, CubaseError, CubaseTimeout, SETUP_HINT, _parse_number
 from . import refs as R
 from . import tempo as TM
 from . import journal as JR
@@ -1816,11 +1816,109 @@ def set_object_parameter(object_id: Union[int, str], tag: int, value: Optional[f
     res = b.request("da_set", root=root, object_id=oid, tag=tag, value=value, display=display, plain=plain)
     _reread(b, root, oid, tag, res)
     warns = _write_warnings(b, root, oid, tag, res, value, display, plain)
+    fz = _frozen_warning(b, root, tag, info)
+    if fz:
+        warns.append(fz)
     if info:
         res["resolved"] = {**info, "root": root, "object_id": oid}
     if warns:
         res["warnings"] = warns
     return res
+
+
+# ---------------------------------------------------------------- frozen tracks
+# Checked on Cubase 16.0.5: every audio channel has a "freeze" parameter (tag 4113) that reads "Activ." (1) while
+# the track is frozen; the channel's insert container then has "Activo" (4097) off. A frozen track's plug-ins can
+# still be read and changed, but nothing they do is heard until it is unfrozen. Writing freeze makes Cubase open
+# a dialog (unfreeze: a confirmation; freeze: "Opciones de congelar canal" with the tail length) and it does not
+# answer the bridge until the person accepts it on screen.
+TAG_FREEZE = 4113
+
+
+def _frozen_warning(b: CubaseBridge, root: str, tag: int, info: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Warning for a write inside a channel that is frozen (only when the channel is known by name)."""
+    cid = (info or {}).get("channel_id")
+    if cid is None or root != "mixconsole" or tag == TAG_FREEZE:
+        return None
+    try:
+        r = b.request("da_get", root="mixconsole", object_id=cid, tag=TAG_FREEZE, timeout=3)
+        if float(r.get("value") or 0) > 0.5:
+            return (f"Channel '{info.get('channel')}' is FROZEN: the value was written but nothing it changes is "
+                    "heard until the track is unfrozen (unfreeze_track).")
+    except Exception:  # a channel without the parameter, or a slow Cubase: no warning rather than a failure
+        return None
+    return None
+
+
+def _frozen_channels(b: CubaseBridge, names: Optional[List[str]] = None) -> Tuple[List[Dict[str, Any]], int]:
+    """(frozen channels, channels that have the freeze parameter) for the whole project."""
+    want = [n.lower() for n in (names or [])]
+    frozen: List[Dict[str, Any]] = []
+    checked, off = 0, 0
+    while True:
+        r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[TAG_FREEZE], timeout=25)
+        for c in r.get("channels", []):
+            fl = _flag_of(c, TAG_FREEZE)
+            if fl is None:
+                continue
+            if want and not any(w in str(c.get("title")).lower() for w in want):
+                continue
+            checked += 1
+            if fl:
+                frozen.append({"name": c.get("title"), "id": c.get("id"), "type": c.get("type")})
+        if not r.get("more") or not r.get("channels"):
+            break
+        off = r["next_offset"]
+    return frozen, checked
+
+
+@tool
+def frozen_tracks(names: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Which tracks are FROZEN, in the whole project (a few requests). A frozen track's plug-ins can be read and
+    changed, but nothing they do is heard until it is unfrozen. names = optional name substrings to look at.
+    Read-only."""
+    b = bridge()
+    frozen, checked = _frozen_channels(b, names)
+    return {"checked": checked, "frozen_count": len(frozen), "frozen": [f["name"] for f in frozen],
+            "channels": frozen,
+            "note": "Frozen tracks do not react to plug-in changes. unfreeze_track unfreezes one (Cubase asks for "
+                    "a confirmation on screen)." if frozen else "No frozen tracks."}
+
+
+@tool
+def unfreeze_track(track: Union[int, str], wait_s: float = 60.0) -> Dict[str, Any]:
+    """Unfreeze ONE track so its plug-ins sound again. Asks Cubase once (never retried: a repeat would toggle it
+    back). Cubase shows a confirmation dialog on screen and does not answer NeoCP until the person accepts it, so
+    this waits up to `wait_s` seconds (max 100) for the freeze flag to change; if nobody accepted in time it says
+    so and leaves the request pending: accept it in Cubase and check with frozen_tracks. Freezing again is
+    deliberately not offered: Cubase asks for the tail length and renders. Not recorded in the change journal."""
+    b = bridge()
+    root, oid, info = R.resolve_object(b, track, "mixconsole")
+    if (info or {}).get("plugin"):
+        raise ValueError("give a track (channel), not a plug-in")
+    name = (info or {}).get("channel") or str(track)
+    cur = b.request("da_get", root=root, object_id=oid, tag=TAG_FREEZE, timeout=5)
+    if float(cur.get("value") or 0) < 0.5:
+        return {"track": name, "frozen": False, "status": "already_unfrozen"}
+    wait = max(5.0, min(float(wait_s), 100.0))
+    j = getattr(b, "journal", None)
+    with (j.suspended() if j is not None else contextlib.nullcontext()):
+        try:
+            b.request("da_set", root=root, object_id=oid, tag=TAG_FREEZE, value=0.0, timeout=8)
+        except CubaseTimeout:
+            pass  # expected: Cubase is waiting for the confirmation dialog
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(2.0)
+        try:
+            r = b.request("da_get", root=root, object_id=oid, tag=TAG_FREEZE, timeout=4)
+        except CubaseError:
+            continue  # Cubase is still waiting for the dialog, or the bridge is pausing for a moment
+        if float(r.get("value") or 0) < 0.5:
+            return {"track": name, "frozen": False, "status": "unfrozen"}
+    return {"track": name, "frozen": True, "status": "waiting_for_confirmation",
+            "note": f"Cubase did not finish within {wait:.0f} s: it is waiting for the confirmation on screen. "
+                    "Accept it there and check with frozen_tracks. NeoCP did not repeat the request."}
 
 
 @tool
