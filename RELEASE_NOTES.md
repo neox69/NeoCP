@@ -31,6 +31,12 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 * Alternar no se anota en el diario; la decisión sí: si te quedas con B, `undo()` lo revierte. `ab_switch`, `ab_status`, `ab_finish` para manejarlo desde la conversación.
 * El panel avisa a NeoCP mientras está sonando y `ab_prepare` se niega a grabar hasta que se pare: el bucle sale por el mismo dispositivo que se graba, y si no se mezclaba con la grabación de Cubase (se oían varios momentos de la canción solapados). Reproducir ya no puede montar dos bucles a la vez y el audio se corta al cerrar la pestaña.
 
+### Permisos: menos avisos
+* Cada herramienta declara ahora si es **de solo lectura**, **de escritura** o **destructiva** (anotaciones estándar de MCP: `readOnlyHint`, `destructiveHint`, y `openWorldHint` siempre en falso, porque todo es local). El servidor no se concede permisos a sí mismo: lo que cambia es que el cliente puede agrupar las herramientas y tú dejas el grupo de solo lectura en "Permitir siempre" de una vez.
+* Criterio conservador: es de solo lectura la que no cambia nada de Cubase ni mueve el transporte. Escuchar o medir con el proyecto sonando (`listen_to_channel`, `activity_map`, `meter_window`, `analyze_vocal_consistency`...) pone en solo o da a reproducir, así que cuenta como escritura. `list_tracks` y `mixer_overview` pueden cambiar la página del banco espejo del mezclador (una vista, no la mezcla) y cuentan como solo lectura.
+* Las que escriben pero se pueden deshacer declaran `destructiveHint=false` de forma explícita: sin ello, MCP obliga al cliente a suponer que son destructivas.
+* La clasificación vive en `neocp/permissions.py`. Un test falla si se añade una herramienta sin clasificar.
+
 ### Consistencia vocal
 * **`analyze_vocal_consistency`**: mide una voz frase a frase y la compara consigo misma. El audio sale de un canal (se pone en solo y se graba, hasta 100 s por llamada) o de un archivo (un bounce de la voz).
 * Por frase mide el volumen (LUFS), el pico y la dinámica, el equilibrio graves-medios frente a medios (150-400 Hz frente a 1-3 kHz) y la sibilancia (5-10 kHz frente a 200 Hz-4 kHz, media y ráfagas). No da nada por supuesto: son medidas, y las señales (`nivel_alto`, `nivel_bajo`, `graves_medios_altos`, `graves_medios_bajos`, `sibilancia_alta`) salen de comparar cada frase con la mediana de las frases de su misma sección.

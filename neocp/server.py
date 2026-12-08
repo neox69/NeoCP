@@ -26,6 +26,7 @@ from . import refs as R
 from . import tempo as TM
 from . import journal as JR
 from . import ab as AB
+from . import permissions as PERM
 from . import scales as SC
 
 logging.basicConfig(level=os.environ.get("NEOCP_LOG", "INFO"),
@@ -159,10 +160,18 @@ def tool(fn):
     # Tools return JSON text (or Image content). Disable structured output: newer mcp versions (>= 1.10)
     # would otherwise build an output schema from the wrapped function's "-> Dict" annotation and reject
     # the string result ("Error executing tool ...").
-    try:
-        return mcp.tool(structured_output=False)(wrapper)
-    except TypeError:  # mcp < 1.10 has no structured_output parameter
-        return mcp.tool()(wrapper)
+    # Annotations (read-only / writes / destructive) let the client group the tools so the user can allow the
+    # read-only group at once; see permissions.py. Older mcp versions without them just skip them.
+    ann = PERM.annotations_for(fn.__name__)
+    for kw in ({"structured_output": False, "annotations": ann}, {"structured_output": False},
+               {"annotations": ann}, {}):
+        if ann is None and "annotations" in kw:
+            continue
+        try:
+            return mcp.tool(**kw)(wrapper)
+        except TypeError:  # this mcp version lacks that parameter: try without it
+            continue
+    return mcp.tool()(wrapper)
 
 
 def commands() -> List[Dict[str, Any]]:

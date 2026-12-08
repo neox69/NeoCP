@@ -145,6 +145,10 @@ claude mcp add neocp -- neocp
 
 Después pregunta a Claude: *"¿qué hay en mi proyecto de Cubase?"*
 
+### Menos avisos de permiso
+
+NeoCP no puede darse permisos a sí mismo (los guarda y aplica tu cliente, y los concedes tú), pero sí declara qué hace cada herramienta con las anotaciones estándar de MCP: **solo lectura**, **escritura** (se puede deshacer con `undo`) o **destructiva** (borra o sobrescribe: `undo`, `write_automation`, `clear_automation`, `remove_plugin`, `track_operation`, `execute_command`, `project_action`). En Claude Desktop, abre *Ajustes → Conectores → NeoCP* y deja el grupo de solo lectura en *Permitir siempre*; las de escritura y las destructivas pueden seguir pidiendo aprobación. La lista completa está en `neocp/permissions.py`.
+
 ## Herramientas (110)
 
 **Conexión y sesión**: `connection_status`, `reconnect`, `get_session_info`, `review_project` (revisión instantánea: solos olvidados, pistas armadas, faders altos o sin equilibrar, todo al centro, sin envíos…), `list_tracks`, `get_track_info`, `get_selected_track_info`
