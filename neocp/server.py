@@ -398,6 +398,90 @@ def system_load(top: int = 8, sample_s: float = 1.0, watch: Optional[List[str]] 
 
 
 @tool
+def diagnose_performance(measure_s: float = 8.0, play: bool = False, top: int = 10, inventory: bool = True,
+                         offset: int = 0, max_inventory_s: float = 60.0) -> Dict[str, Any]:
+    """Phase 1 (read-only) of the performance diagnosis: why does playback stutter?
+    (1) Splits Cubase's CPU by THREAD over `measure_s` seconds: one thread near 100 % of a core means a serial
+    bottleneck (a track, a group or the master chain) that causes dropouts even when total CPU looks low.
+    play=True starts playback from the cursor for the measurement and stops it afterwards (the cursor moves);
+    otherwise it measures as it is (measure while playing for a real reading).
+    (2) Lists every non-frozen channel's plug-ins and ranks channels by an ESTIMATED weight (known heavy plug-ins
+    count more; frozen channels cost nothing). The weights only order the candidates: the CPU split is the
+    measurement. Large projects: the inventory is paged by `offset` (time-limited per call, see `next_offset`).
+    It changes nothing in the project. Needs psutil."""
+    from . import perf as P
+    try:
+        import psutil
+    except ImportError as e:
+        raise RuntimeError("diagnose_performance needs psutil: pip install psutil") from e
+    b = bridge()
+    out: Dict[str, Any] = {}
+    measure_s = max(2.0, min(float(measure_s), 30.0))
+    proc = P.find_cubase(psutil)
+    if proc is None:
+        out["cpu"] = {"error": "No Cubase/Nuendo process found on this machine (is NeoCP running on the PC with Cubase?)"}
+    else:
+        was_playing = bool(_flag(b, "transport.play"))
+        started = False
+        if play and not was_playing:
+            b.set("transport.play", 1.0)
+            started = True
+            time.sleep(1.0)
+        try:
+            stats = P.sample_threads(proc, measure_s)
+        finally:
+            if started:
+                b.set("transport.stop", 1.0)
+                time.sleep(0.05)
+                b.set("transport.stop", 0.0)
+        playing = was_playing or started
+        out["cpu"] = {**stats, "playing_during_measurement": playing,
+                      "verdict": P.verdict(stats, psutil.cpu_count(logical=True) or 1, playing)}
+        if started:
+            out["cursor_note"] = "Playback was started for the measurement and stopped; the cursor moved."
+    if inventory:
+        frozen_names = {f["name"] for f in _frozen_channels(b)[0]}
+        chans: List[Dict[str, Any]] = []
+        off = 0
+        while True:
+            r = b.request("da_channels", root="mixconsole", offset=off, limit=60, tags=[TAG_FREEZE], timeout=25)
+            chans += [{"name": c.get("title"), "type": c.get("type"), "id": c.get("id")} for c in r.get("channels", [])]
+            if not r.get("more") or not r.get("channels"):
+                break
+            off = r["next_offset"]
+        t0 = time.monotonic()
+        inv: List[Dict[str, Any]] = []
+        i = max(0, int(offset))
+        errors: List[str] = []
+        while i < len(chans) and time.monotonic() - t0 < max(5.0, min(float(max_inventory_s), 70.0)):
+            c = chans[i]
+            i += 1
+            if c["name"] in frozen_names:
+                inv.append({**c, "frozen": True, "plugins": []})
+                continue
+            try:
+                res = b.request("da_chain", root="mixconsole", object_id=c["id"], include_params=False, timeout=20)
+            except CubaseError as e:
+                errors.append(f"{c['name']}: {e}")
+                continue
+            plugins = [{"slot": s.get("slot"), "plugin": s.get("name"), "bypassed": s.get("bypassed")}
+                       for s in res.get("slots", []) if not s.get("empty") and s.get("name")]
+            inv.append({**c, "frozen": False, "plugins": plugins})
+        out["inventory"] = {"channels_total": len(chans), "channels_read": len(inv), "frozen": len(frozen_names),
+                            "plugins_read": sum(len(c["plugins"]) for c in inv),
+                            "heaviest_channels": P.rank_channels(inv, top)}
+        if i < len(chans):
+            out["inventory"]["next_offset"] = i
+            out["inventory"]["note"] = f"{len(chans) - i} channels left: call again with offset={i}."
+        if errors:
+            out["inventory"]["errors"] = errors[:5]
+        out["inventory"]["weights_note"] = ("Weights are a rough estimate by plug-in family (bypassed plug-ins still "
+                                            "count: bypass does not free CPU). Phase 2 will measure the real effect "
+                                            "of switching candidates off.")
+    return out
+
+
+@tool
 def performance_probe() -> Dict[str, Any]:
     """Look for Cubase's performance / ASIO-Guard / CPU / disk meters in the DirectAccess object tree. Most
     Cubase versions do not expose them: then the answer says so (use system_load for process CPU, or open

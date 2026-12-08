@@ -93,6 +93,7 @@ def args_for(name, wav):
         "ab_prepare": {"changes": [{"object": 7, "tag": 4300, "value": 0.6}], "level_match": False, "open_panel": False},
         "ab_switch": {"side": "A"}, "ab_finish": {"keep": "A"}, "ab_status": {},
         "analyze_vocal_consistency": {"channel": "Compressor", "start_bar": 1, "seconds": 0.2},
+        "diagnose_performance": {"measure_s": 2, "max_inventory_s": 10},
         "unfreeze_track": {"track": "Compressor", "wait_s": 5},
     }
     return table.get(name, {})
