@@ -11,6 +11,10 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## Próxima versión (sin publicar)
 
+### Diagnóstico: `neocp doctor`
+* **`neocp doctor`** (también `neocp-doctor` y la herramienta MCP `doctor`): revisa en un informe qué falla y cómo arreglarlo. Comprueba la versión que corre y desde qué carpeta, **en qué archivo de configuración de Claude Desktop está NeoCP** (incluida la ubicación de la versión de la Microsoft Store, `Claude-Data`) y si el comando existe, procesos de Cubase, Voicemeeter y loopMIDI, **servidores NeoCP viejos que siguen vivos y ocupan los puertos MIDI**, si el script instalado en Cubase coincide con el de esta versión, puertos MIDI, dispositivos de audio de escucha y carpeta de exportación. Desde Claude añade el estado en vivo: versión del script, timeouts y si el cortacircuitos está abierto.
+* No cambia nada; devuelve código de salida 1 si hay algún fallo.
+
 ### Diario de cambios y deshacer
 * **Todo lo que NeoCP escribe en Cubase queda anotado** con el valor que había antes: parámetros de plugins y de canal, faders, panorama, mute, solo y envíos. Un paso = una llamada a una herramienta; si una llamada escribe el mismo parámetro muchas veces (por ejemplo la búsqueda de `set_object_parameter_units`), el paso guarda el primer "antes" y el último "después".
 * **`journal_history`**: lo último que se ha cambiado, como "veu 2 / FabFilter Pro-C 2 / Threshold: -8.30 dB -> -12.00 dB". El diario se guarda también en `Documents/NeoCP/journal` y sobrevive a un reinicio del servidor.
