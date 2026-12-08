@@ -11,6 +11,12 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## Próxima versión (sin publicar)
 
+### Comandos de Cubase: una sola ejecución
+* `transport next_marker` / `previous_marker` (y cualquier comando de Cubase) saltaban **a veces dos marcadores** en vez de uno. Comprobado en un proyecto real con 14 marcadores: tres pulsaciones cayeron en los compases 23, 31 y 47, saltándose el 7 y el 39. Los comandos se mandaban por NRPN, que llega en dos tramos (0 → 0,99 → 1), y Cubase podía ejecutarlos con los dos. Ahora todos los comandos van por la petición `cmd` del script, que los activa una sola vez.
+
+### Pistas congeladas en las revisiones
+* **`review_project`** y **`project_state_check`** avisan ahora de las pistas congeladas (qué pistas son y que sus plugins se pueden cambiar pero no se oye nada hasta descongelarlas con `unfreeze_track`). Si Cubase no contesta a esa consulta extra, la revisión sigue sin el aviso en vez de fallar.
+
 ### Perfiles de plugins en JSON
 * Las escalas de plugins (dB, Hz, ms, %) ya no están escritas en el código: viven en `neocp/data/plugin_profiles.json` (Pro-Q 3, Pro-L 2, Pro-C 2, Blue Cat's Gain, con exactamente las mismas escalas de antes).
 * **Plugins propios**: archivos `.json` en `Documents/NeoCP/profiles` (o `NEOCP_PROFILES`), con escalas `linear` o `log` y, si hace falta, bandas por tag. Se miran antes que los de serie y se recargan sin reiniciar.
