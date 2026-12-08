@@ -41,7 +41,7 @@ class ABSession:
         self.clips = clips or {}
         self.mode = "audio" if self.clips else "live"
         self.clip_gain_db = clip_gain_db or {"A": 0.0, "B": 0.0}
-        self.side = "A" if self.mode == "audio" else "B"
+        self.side = "A"  # both modes start from the original state; B is applied only when chosen
         self.blind = blind
         # in blind mode the panel shows 1 / 2; which one is B is decided at random and revealed at the end
         self.blind_map = {"1": "A", "2": "B"} if random.random() < 0.5 else {"1": "B", "2": "A"}
@@ -162,6 +162,7 @@ kbd{background:#2b2f36;border-radius:4px;padding:1px 6px}
 <div class="row"><button class="big" id="bA">A</button><button class="big" id="bB">B</button></div>
 <div id="player" style="display:none;margin-top:16px"><button id="play" style="padding:12px 22px;border-radius:10px;border:0;background:#22c55e;color:#06210f;font-size:18px;font-weight:700;cursor:pointer">▶ Reproducir</button>
 <span class="mut" id="pinfo" style="margin-left:12px"></span></div>
+<div id="err" style="display:none;margin-top:10px;color:#f87171"></div>
 <p class="mut" id="help">Teclado: <kbd>A</kbd> / <kbd>B</kbd> (o <kbd>1</kbd> / <kbd>2</kbd>) y <kbd>espacio</kbd> para alternar.</p>
 <div class="keep" id="keep"><button id="kA">Me quedo con A</button><button id="kB">Me quedo con B</button></div>
 <div class="card" id="level"></div>
@@ -172,23 +173,33 @@ const base=location.pathname.replace(/\\/$/,'');let st=null,busy=false;
 // audio mode: both clips play in sync in a loop; switching only changes which one is heard (instant, same spot)
 let ctx=null,gains={},bufs={},srcs=[],playing=false,cur=null,loaded=false;
 const db=x=>Math.pow(10,(x||0)/20);
-async function loadClips(){if(loaded)return;loaded=true;ctx=new (window.AudioContext||window.webkitAudioContext)();
-const names=(st.blind&&!st.decision)?['1','2']:['A','B'];for(const n of names){const r=await fetch(base+'/clip/'+n);
-bufs[n]=await ctx.decodeAudioData(await r.arrayBuffer());const g=ctx.createGain();g.gain.value=0;g.connect(ctx.destination);gains[n]=g}
-document.getElementById('pinfo').textContent='Bucle de '+bufs[names[0]].duration.toFixed(1)+' s · mismo pasaje grabado con cada versión';}
+let loading=null;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function showErr(e){const d=document.getElementById('err');d.textContent='Error: '+(e&&e.message?e.message:e);d.style.display='block'}
+async function getClip(n){let last=null;for(let i=0;i<3;i++){try{const r=await fetch(base+'/clip/'+n,{cache:'no-store'});
+if(!r.ok)throw new Error('clip '+n+': HTTP '+r.status);return await ctx.decodeAudioData(await r.arrayBuffer())}catch(e){last=e;await sleep(300+i*200)}}throw last}
+// `loaded` only becomes true when BOTH clips are decoded; a failed attempt can be retried by pressing Play again
+function loadClips(){if(loaded)return Promise.resolve();if(loading)return loading;
+loading=(async()=>{if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();
+const names=(st.blind&&!st.decision)?['1','2']:['A','B'];const nb={},ng={};
+for(const n of names){nb[n]=await getClip(n);const g=ctx.createGain();g.gain.value=0;g.connect(ctx.destination);ng[n]=g}
+bufs=nb;gains=ng;loaded=true;
+document.getElementById('pinfo').textContent='Bucle de '+bufs[names[0]].duration.toFixed(1)+' s · mismo pasaje grabado con cada versión';
+document.getElementById('err').style.display='none'})();
+loading.catch(()=>{}).then(()=>{loading=null});return loading}
 function hear(n){cur=n;if(!ctx)return;const t=ctx.currentTime;for(const k in gains){const v=(k===n)?db((st.clip_gain_db||{})[k]):0;
 gains[k].gain.cancelScheduledValues(t);gains[k].gain.setTargetAtTime(v,t,0.008)}}
 let beat=null;const ping=on=>{try{fetch(base+'/playing?on='+(on?1:0),{method:'POST'})}catch(e){}};
 function startPlay(){stopPlay();const t=ctx.currentTime+0.05;srcs=[];for(const k in bufs){const s=ctx.createBufferSource();s.buffer=bufs[k];s.loop=true;s.connect(gains[k]);s.start(t);srcs.push(s)}playing=true;hear(cur||Object.keys(bufs)[0]);document.getElementById('play').textContent='■ Parar';ping(true);beat=setInterval(()=>ping(true),1500)}
 function stopPlay(){for(const s of srcs)try{s.stop()}catch(e){};srcs=[];if(beat){clearInterval(beat);beat=null;ping(false)}playing=false;document.getElementById('play').textContent='▶ Reproducir'}
-let starting=false;document.getElementById('play').onclick=async()=>{if(starting)return;starting=true;try{await loadClips();await ctx.resume();playing?stopPlay():startPlay()}finally{starting=false}};
+let starting=false;document.getElementById('play').onclick=async()=>{if(starting)return;starting=true;try{await loadClips();await ctx.resume();playing?stopPlay():startPlay()}catch(e){showErr(e)}finally{starting=false}};
 addEventListener('pagehide',()=>{if(playing)stopPlay()});
 async function call(p){if(st&&st.mode==='audio'&&!st.decision){const m=p.match(/side=(\\w)/);
  if(p.startsWith('/switch')&&m){hear(m[1]);st.side=m[1];draw()}else if(p==='/toggle'){const ks=Object.keys(bufs);if(ks.length){const n=(cur===ks[0])?ks[1]:ks[0];hear(n);st.side=n;draw()}}}
  if(busy)return;busy=true;try{const r=await fetch(base+p,{method:'POST'});const ns=await r.json();if(!(st&&st.mode==='audio'&&!ns.decision))st=ns;else{st.switches=ns.switches}
- if(ns.decision){st=ns;stopPlay()}draw()}finally{busy=false}}
+ if(ns.decision){st=ns;stopPlay()}draw()}catch(e){showErr(e)}finally{busy=false}}
 async function poll(){try{const r=await fetch(base+'/state');const ns=await r.json();if(st&&st.mode==='audio'&&!ns.decision){st.switches=ns.switches}else st=ns;
-if(st.mode==='audio'){document.getElementById('player').style.display='block';
+if(st.mode==='audio'){document.getElementById('player').style.display='block';if(!loaded&&!loading&&!st.decision)loadClips().catch(()=>{});
 document.getElementById('help').innerHTML='Pulsa <b>Reproducir</b> (no hace falta Cubase) y cambia con <kbd>A</kbd>/<kbd>B</kbd> (o <kbd>1</kbd>/<kbd>2</kbd>) o <kbd>espacio</kbd>: el cambio es instantáneo y en el mismo punto.'}
 draw()}catch(e){}}
 function draw(){if(!st)return;const blind=st.blind&&!st.decision;const L=blind?['1','2']:['A','B'];
@@ -226,6 +237,8 @@ class Panel:
         panel = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *a: Any) -> None:  # keep stdout clean: it is the MCP channel
                 pass
 
@@ -234,8 +247,14 @@ class Panel:
                 self.send_header("Content-Type", ctype + "; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                except (ConnectionError, OSError):  # the tab went away mid-download: nothing to do
+                    pass
+                self.close_connection = True
 
             def _route(self, method: str) -> None:
                 u = urlparse(self.path)
@@ -280,7 +299,11 @@ class Panel:
             def do_POST(self) -> None:
                 self._route("POST")
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        class _Server(ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 128  # the default backlog (5) drops connections when the tab asks for several at once
+
+        self.httpd = _Server(("127.0.0.1", port), Handler)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="neocp-ab-panel", daemon=True)
         self.thread.start()

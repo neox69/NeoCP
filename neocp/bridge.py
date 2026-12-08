@@ -231,7 +231,9 @@ class CubaseBridge:
         """Is Cubase alive and answering? Sends a ping (outside the circuit breaker) and reports queue stats."""
         now = time.time()
         out: Dict[str, Any] = {
-            "connected": self.connected, "script_restarted": self.script_restarted,
+            # `connected` = this process has done the handshake with the script (it is done by the first tool that
+            # needs Cubase, or by reconnect). It is NOT "Cubase is reachable": that is `status` (from the ping).
+            "connected": self.connected, "handshake_done": self.connected, "script_restarted": self.script_restarted,
             "consecutive_timeouts": self.consecutive_timeouts, "total_timeouts": self.total_timeouts,
             "automatic_retries": self.retries_done, "requests_sent": self.requests_sent,
             "breaker_open": now < self._breaker_until,
@@ -259,6 +261,14 @@ class CubaseBridge:
             out["advice"] = "Cubase answers slowly: it is busy. Wait and avoid heavy bulk reads meanwhile."
         elif self.script_restarted:
             out["advice"] = "The script was reloaded in Cubase: call reconnect before using other tools."
+        elif not self.connected and out.get("status") in ("ok", "slow"):
+            out["state"] = "needs_handshake"
+            out["advice"] = ("Cubase answers (see ping_ms) but this NeoCP process has not done the handshake yet, so "
+                             "connected=false and 0 requests are expected right after (re)starting the server. "
+                             "The first tool that needs Cubase does it by itself; reconnect does it now.")
+        if "state" not in out:
+            out["state"] = {"ok": "ready" if self.connected else "needs_handshake", "slow": "slow",
+                            "not_responding": "not_responding"}.get(out.get("status"), "unknown")
         return out
 
     def fresh(self, keys: List[str]) -> None:

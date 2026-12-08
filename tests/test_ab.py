@@ -22,12 +22,12 @@ def _params():
 def test_session_switch_and_decide():
     applied = []
     s = AB.ABSession("prueba", _params(), lambda p, side: applied.append(side))
-    assert s.side == "B"
-    s.switch("A")
+    assert s.side == "A" and applied == []  # starts from the original state, writes nothing
+    s.switch("B")
     s.toggle()
-    assert applied == ["A", "B"] and s.switches == 2
-    s.switch("B")  # already there: nothing written
-    assert applied == ["A", "B"]
+    assert applied == ["B", "A"] and s.switches == 2
+    s.switch("A")  # already there: nothing written
+    assert applied == ["B", "A"]
     assert s.decide("A") == "A" and applied[-1] == "A"
     with pytest.raises(ValueError):
         s.switch("B")
@@ -50,11 +50,11 @@ def test_panel_http():
         page = urllib.request.urlopen(panel.url).read().decode()
         assert "Me quedo con" in page
         st = json.loads(urllib.request.urlopen(panel.url + "state").read())
-        assert st["side"] == "B"
-        req = urllib.request.Request(panel.url + "switch?side=A", method="POST")
-        assert json.loads(urllib.request.urlopen(req).read())["side"] == "A"
-        req = urllib.request.Request(panel.url + "toggle", method="POST")
+        assert st["side"] == "A"
+        req = urllib.request.Request(panel.url + "switch?side=B", method="POST")
         assert json.loads(urllib.request.urlopen(req).read())["side"] == "B"
+        req = urllib.request.Request(panel.url + "toggle", method="POST")
+        assert json.loads(urllib.request.urlopen(req).read())["side"] == "A"
         bad = f"http://127.0.0.1:{panel.port}/wrong-token/state"
         with pytest.raises(urllib.error.HTTPError):
             urllib.request.urlopen(bad)
@@ -82,7 +82,10 @@ def test_ab_tools_keep_b_then_undo(abb):
     call(S.set_object_parameter, 7, 4300, 0.5, root="mixconsole")
     r = call(S.ab_prepare, [{"object": "Vocal/Blue Cat Gain", "tag": 4300, "value": 0.7}], level_match=False,
              open_panel=False, mode="live")
-    assert r["side"] == "B" and r["panel"].startswith("http://127.0.0.1:") and _gain() == pytest.approx(0.7, abs=1e-3)
+    # live starts from A: Cubase still holds the original value until B is chosen (read back from Cubase)
+    assert r["side"] == "A" and r["panel"].startswith("http://127.0.0.1:") and _gain() == pytest.approx(0.5, abs=1e-3)
+    call(S.ab_switch, "B")
+    assert _gain() == pytest.approx(0.7, abs=1e-3)
     call(S.ab_switch, "A")
     assert _gain() == pytest.approx(0.5, abs=1e-3)
     steps_before = len(call(S.journal_history, limit=50)["steps"])
@@ -194,3 +197,45 @@ def test_ab_refuses_to_record_while_the_panel_is_playing(abb, monkeypatch):
     r2 = call(S.ab_prepare, [{"object": 7, "tag": 4300, "value": 0.6}], open_panel=False)
     assert r2["mode"] == "audio"
     call(S.ab_finish, keep="A")
+
+
+def test_panel_serves_clips_reliably_under_parallel_polling():
+    """clip/A and clip/B 50 times in a row while /state is polled in parallel: 100 % must arrive complete."""
+    import threading
+    import numpy as np
+    holder = {"s": AB.ABSession("clips", _params(), lambda p, side: None)}
+    wav = AB.wav_bytes(np.zeros((44100, 2), dtype=np.float32) + 0.1, 44100)
+    holder["s"].clips = {"A": wav, "B": wav}
+    panel = AB.Panel(lambda: holder["s"])
+    stop = threading.Event()
+    errs = []
+
+    def poll():
+        while not stop.is_set():
+            try:
+                urllib.request.urlopen(panel.url + "state", timeout=5).read()
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"state: {e}")
+
+    ts = [threading.Thread(target=poll) for _ in range(3)]
+    for t in ts:
+        t.start()
+    try:
+        for _ in range(50):
+            for n in ("A", "B"):
+                body = urllib.request.urlopen(panel.url + "clip/" + n, timeout=5).read()
+                assert body == wav
+    finally:
+        stop.set()
+        for t in ts:
+            t.join()
+        panel.close()
+    assert not errs
+
+
+def test_panel_page_never_fails_silently():
+    page = AB._PAGE
+    assert 'id="err"' in page and "showErr" in page
+    # `loaded` is set only after both clips are decoded, not at the start of loadClips
+    body = page[page.index("function loadClips"):page.index("function hear")]
+    assert body.index("loaded=true") > body.index("await getClip")
