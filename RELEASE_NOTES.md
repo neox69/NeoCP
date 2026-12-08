@@ -11,6 +11,11 @@ The installer needs no admin rights and no pre-installed Python. Full guide (Spa
 
 ## Próxima versión (sin publicar)
 
+### Rendimiento: `diagnose_performance` (fase 1, solo lectura)
+* Reparte la CPU de Cubase **por hebra** durante unos segundos (con `play=True` arranca la reproducción y la para al terminar). Una sola hebra cerca del 100 % de un núcleo es un camino serie (una pista, un grupo o la cadena del master) y causa cortes aunque la CPU total parezca baja.
+* Lista los plugins de todas las pistas no congeladas y ordena las pistas por un peso **estimado** (instrumentos, reverbs de convolución, afinación, limitadores y multibandas pesan más; las pistas congeladas no cuentan). El peso solo ordena candidatos: la medida real es la CPU por hebra. En proyectos grandes se pagina con `offset`.
+* No cambia nada del proyecto. La fase 2 medirá el efecto real de apagar candidatos.
+
 ### Diagnóstico: `neocp doctor`
 * **`neocp doctor`** (también `neocp-doctor` y la herramienta MCP `doctor`): revisa en un informe qué falla y cómo arreglarlo. Comprueba la versión que corre y desde qué carpeta, **en qué archivo de configuración de Claude Desktop está NeoCP** (incluida la ubicación de la versión de la Microsoft Store, `Claude-Data`) y si el comando existe, procesos de Cubase, Voicemeeter y loopMIDI, **servidores NeoCP viejos que siguen vivos y ocupan los puertos MIDI**, si el script instalado en Cubase coincide con el de esta versión, puertos MIDI, dispositivos de audio de escucha y carpeta de exportación. Desde Claude añade el estado en vivo: versión del script, timeouts y si el cortacircuitos está abierto.
 * No cambia nada; devuelve código de salida 1 si hay algún fallo.

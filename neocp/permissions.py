@@ -46,7 +46,7 @@ READ_ONLY = frozenset({
 
 # Escriben (valores, selección, transporte, archivos) pero se pueden deshacer: destructiveHint=False.
 WRITES = frozenset({
-    "reconnect", "run_selftest", "get_tempo_map", "transport", "set_tempo", "set_position", "set_loop_range",
+    "reconnect", "run_selftest", "get_tempo_map", "diagnose_performance", "transport", "set_tempo", "set_position", "set_loop_range",
     "set_cycle", "set_metronome", "select_track", "set_track_volume", "set_track_pan", "set_track_state",
     "set_send", "bank", "create_track", "bind_new_command", "set_quantize_grid", "set_eq_band", "set_pre_filter",
     "set_strip_module", "set_insert_state", "set_instrument_parameter", "instrument_parameter_bank",
